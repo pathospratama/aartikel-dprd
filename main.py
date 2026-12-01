@@ -1,6 +1,6 @@
 """Entry point: scrape → filter → sentimen → Supabase — TANPA BATASAN.
 
-Perubahan final:
+Perubahan final v4 (CI HEADLESS):
 - persist=False di fetch_source (persist manual di main, batch)
 - Checkpoint JSON per sumber (crash-safe)
 - Deduplication via seen_urls
@@ -14,6 +14,8 @@ CI HEADLESS SUPPORT (v3):
 - Env SKIP_GOV_SOURCES: skip sumber pemerintah (Bappeda/Pemkab/PPID)
   Tapi DPRD TETAP diproses karena accessible dari GitHub Actions
 - Env MAX_PAGES_OVERRIDE: override max_pages per sumber
+- Env FETCH_DETAIL_ENABLED: override config.FETCH_DETAIL_ENABLED
+  (false = 3-5 menit, true = 12-26 menit)
 - Env CI / GITHUB_ACTIONS: mode headless (no color, exit code)
 """
 import json
@@ -29,10 +31,21 @@ load_dotenv()
 from rich.console import Console
 from rich.table import Table
 
+# === IMPORT CONFIG ===
+# FETCH_DETAIL_ENABLED di-alias supaya bisa di-override dari env var
 from config import (
     SOURCES, MAX_ARTICLES_OFFICIAL, MAX_ARTICLES_MEDIA,
-    FETCH_DETAIL_ENABLED, SOURCE_TRUST,
+    FETCH_DETAIL_ENABLED as _CFG_FETCH_DETAIL, SOURCE_TRUST,
 )
+
+# === OVERRIDE FETCH_DETAIL_ENABLED DARI ENV (untuk CI) ===
+# Prioritas: env var > config.py
+# Ini fix bug: sebelumnya workflow kirim FETCH_DETAIL_ENABLED=false
+# tapi diabaikan karena config.py override
+FETCH_DETAIL_ENABLED = os.getenv(
+    "FETCH_DETAIL_ENABLED", str(_CFG_FETCH_DETAIL)
+).lower() in ("1", "true", "yes", "y")
+
 from scraper import fetch_source, persist_batch_to_supabase
 from filter_dprd import filter_articles
 from sentiment import add_sentiment_to_articles
@@ -186,6 +199,13 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
 
     print_banner()
 
+    # Info konfigurasi aktif (penting untuk debugging)
+    console.print(
+        f"[dim]Config: fetch_detail={FETCH_DETAIL_ENABLED} | "
+        f"skip_gov={skip_gov} | max_pages_override={max_pages_override or 'config'} | "
+        f"ci={bool(is_ci)}[/dim]"
+    )
+
     # =====================================================
     # SEED SUPABASE
     # =====================================================
@@ -235,10 +255,14 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
         for s in sources_to_process:
             name_s = s.get("name", "")
             url_s = (s.get("url") or "").lower()
+            # DPRD selalu di-keep (accessible dari CI)
             if "DPRD Kuningan" in name_s or "dprd.kuningankab" in url_s:
                 filtered_sources.append(s)
-                console.print(f"[dim]✅ KEEP {name_s} (DPRD accessible dari CI)[/dim]")
+                console.print(
+                    f"[dim]✅ KEEP {name_s} (DPRD accessible dari CI)[/dim]"
+                )
                 continue
+            # Skip sumber gov yang sudah terkonfirmasi block
             if name_s in _GOV_BLOCKED_NAMES:
                 console.print(f"[dim]⏭️  SKIP {name_s} (block IP luar ID)[/dim]")
                 skipped_count += 1
@@ -262,9 +286,9 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
         f"(TANPA BATASAN halaman)...[/bold cyan]"
     )
     if FETCH_DETAIL_ENABLED:
-        console.print("[dim]Detail fetch: AKTIF — estimasi 30-90 menit[/dim]\n")
+        console.print("[dim]Detail fetch: AKTIF — estimasi 12-30 menit[/dim]\n")
     else:
-        console.print("[dim]Detail fetch: NONAKTIF — estimasi 2-5 menit[/dim]\n")
+        console.print("[dim]Detail fetch: NONAKTIF — estimasi 3-5 menit[/dim]\n")
 
     # =====================================================
     # LOOP SUMBER
@@ -452,7 +476,7 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
         exported = 0
 
     # =====================================================
-    # FINAL
+    # FINAL SUMMARY
     # =====================================================
     console.print("\n[bold green]🎉 SELESAI![/bold green]")
     console.print(f"💾 JSON: {json_path}")
@@ -478,7 +502,7 @@ if __name__ == "__main__":
         os.getenv("GITHUB_ACTIONS")
     )
 
-    # CI: matikan color
+    # CI: matikan color untuk readability log
     if is_ci:
         try:
             from rich.console import Console as _C
@@ -488,7 +512,7 @@ if __name__ == "__main__":
 
     main(seed_only=seed_only, skip_supabase=skip_supabase)
 
-    # CI exit code
+    # CI exit code: 0 sukses, 1 fatal, 2 partial
     if is_ci:
         try:
             import glob
@@ -504,10 +528,10 @@ if __name__ == "__main__":
                     )
                     total = len(sources)
                     if failed == total:
-                        sys.exit(1)
+                        sys.exit(1)  # Semua gagal = fatal
                     if failed > 0:
-                        sys.exit(2)
+                        sys.exit(2)  # Partial
         except Exception:
             pass
 
-    sys.exit(0)
+    sys.exit(0)  # Sukses total
