@@ -1,16 +1,23 @@
-"""Entry point: scrape → filter → sentimen → statistik → export.
+"""Entry point: scrape → filter → sentimen → Supabase — TANPA BATASAN.
 
-Versi v5:
-- Mempertahankan pipeline dan preview terminal v4.
-- Output JSON utama berupa array artikel dengan provenance kualitas isi untuk audit.
-- Menyimpan checkpoint setelah setiap sumber selesai.
-- Deduplikasi output hanya berdasarkan URL yang persis sama.
-- Tetap membuat HTML dashboard dan statistik terpisah.
+Perubahan final:
+- persist=False di fetch_source (persist manual di main, batch)
+- Checkpoint JSON per sumber (crash-safe)
+- Deduplication via seen_urls
+- Cap artikel per sumber (MAX_ARTICLES_OFFICIAL / MAX_ARTICLES_MEDIA)
+- Log HTTP dikurangi, progress per sumber jelas
+- Fallback graceful jika Supabase tidak tersedia
+- Export JSON + HTML + stats di akhir
+- Mapping artikel → anggota (Nuzul Rachdy, dll.) via find_members_in_text
 """
 import json
 import logging
+import sys
 from datetime import datetime
 from urllib.parse import urlparse
+
+from dotenv import load_dotenv
+load_dotenv()
 
 from rich.console import Console
 from rich.table import Table
@@ -19,257 +26,401 @@ from config import (
     SOURCES, MAX_ARTICLES_OFFICIAL, MAX_ARTICLES_MEDIA,
     FETCH_DETAIL_ENABLED, SOURCE_TRUST,
 )
-from scraper import fetch_source
+from scraper import fetch_source, persist_batch_to_supabase
 from filter_dprd import filter_articles
 from sentiment import add_sentiment_to_articles
 from analytics import compute_stats
 from preview import (
-    print_banner, print_source_status, print_article_premium,
+    print_banner, print_article_premium,
     print_summary_table, print_stats_panel,
 )
 from export_html import export_html
 
+# =====================================================
+# SUPABASE IMPORTS (opsional)
+# =====================================================
+try:
+    from supabase_client import (
+        seed_master_data as sb_seed_master,
+        query_stats as sb_query_stats,
+        seed_members as sb_seed_members,
+        query_article_by_url as sb_query_article_by_url,
+        save_article_members as sb_save_article_members,
+    )
+    _SUPABASE_ENABLED = True
+except ImportError:
+    _SUPABASE_ENABLED = False
+    sb_seed_master = sb_query_stats = None
+    sb_seed_members = sb_query_article_by_url = sb_save_article_members = None
+
+# =====================================================
+# MEMBERS IMPORT (opsional)
+# =====================================================
+try:
+    from members_master import find_members_in_text
+    _MEMBERS_ENABLED = True
+except ImportError:
+    _MEMBERS_ENABLED = False
+    find_members_in_text = None
+
+
+# =====================================================
+# Logging
+# =====================================================
 logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("urllib3").setLevel(logging.WARNING)
+
 console = Console()
 
 
-def _print_source_summary(all_results: list[dict]):
-    t = Table(title="📡 Ringkasan Sumber", show_lines=True, expand=True)
-    t.add_column("Sumber", style="bold")
-    t.add_column("Status", justify="center")
-    t.add_column("Scraped", justify="right")
-    t.add_column("Lolos Filter", justify="right", style="green")
-    t.add_column("Trust", justify="right", style="cyan")
-    t.add_column("Error", style="red", overflow="fold")
-
-    for r in all_results:
-        status_code = r.get("status")
-        status = "✅" if status_code == "ok" else ("⚠️" if status_code == "partial" else "❌")
-        trust = SOURCE_TRUST.get(r.get("source", ""), 0.7)
-        t.add_row(
-            r.get("source", "unknown"),
-            status,
-            str(r.get("count", len(r.get("articles", [])))),
-            str(len(r.get("filtered", []))),
-            f"{trust:.2f}",
-            (r.get("error") or "-")[:60],
-        )
-    console.print(t)
-
-
-def _domain(url: str, fallback: str = "") -> str:
-    host = urlparse(url or "").netloc.lower()
-    if host.startswith("www."):
-        host = host[4:]
-    return host or fallback
-
-
+# =====================================================
+# Helper
+# =====================================================
 def _iso_date(value):
     if value in (None, ""):
         return None
-    raw = str(value).strip()
     try:
         from dateutil import parser as dateparser
-        parsed = dateparser.parse(raw)
-        return parsed.isoformat(timespec="seconds") if parsed else raw
-    except (ValueError, TypeError, OverflowError):
-        return raw
+        parsed = dateparser.parse(str(value).strip())
+        return parsed.isoformat(timespec="seconds") if parsed else str(value)
+    except Exception:
+        return str(value)
 
 
 def _to_result_article(article: dict, source_name: str) -> dict:
-    """Konversi skema internal DDPS ke 7 field hasil-1.json."""
     url = str(article.get("link") or article.get("url") or "").strip()
-    summary = str(article.get("summary") or article.get("ringkasan") or "").strip()
-    content = str(article.get("content") or article.get("isi") or "").strip()
+    summary = str(article.get("summary") or "").strip()
+    content = str(article.get("content") or "").strip()
     quality = article.get("content_quality")
     if not quality:
         quality = "lengkap" if content and len(content) > len(summary) + 100 else (
             "ringkasan_saja" if content or summary else "kosong"
         )
+
     return {
-        "judul": str(article.get("title") or article.get("judul") or "").strip(),
+        "judul": str(article.get("title") or "").strip(),
         "url": url,
-        "tanggal": _iso_date(article.get("date") or article.get("tanggal")),
-        "gambar": article.get("image") or article.get("gambar") or None,
+        "tanggal": _iso_date(article.get("date")),
+        "gambar": article.get("image") or None,
         "ringkasan": summary,
         "isi": content or summary,
-        "sumber": _domain(url, source_name),
+        "sumber": urlparse(url).netloc.replace("www.", "") or source_name,
         "kualitas_isi": quality,
-        "mode_pengambilan": article.get("source_mode") or "live_http",
-        "asal_isi": article.get("content_source") or "tidak_diketahui",
-        "snapshot_file": article.get("snapshot_file"),
+        "relevance_score": article.get("relevance_score", 0),
+        "curation_status": article.get("curation_status", "PENDING_REVIEW"),
+        "matched_keywords": article.get("matched_keywords", []),
+        "categories": article.get("categories", []),
+        "commissions": article.get("commissions", []),
+        "factions": article.get("factions", []),
+        "dapils": article.get("dapils", []),
+        "sentiment": article.get("sentiment"),
+        "sentiment_score": article.get("sentiment_score"),
     }
 
 
-def _write_json(path: str, articles: list[dict]):
+def _write_json(path, data):
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(articles, f, ensure_ascii=False, indent=2)
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def main():
+def _save_member_relations(filtered_articles: list[dict], source_name: str) -> int:
+    """Simpan relasi artikel → anggota yang disebut.
+
+    Return: jumlah relasi yang berhasil disimpan.
+    """
+    if not (_SUPABASE_ENABLED and _MEMBERS_ENABLED):
+        return 0
+
+    total_saved = 0
+    for article in filtered_articles:
+        try:
+            # Gabung title + summary + content untuk cakupan lebih luas
+            text = " ".join([
+                article.get("title") or "",
+                article.get("summary") or "",
+                article.get("content") or "",
+            ])
+            found = find_members_in_text(text)
+            if not found:
+                continue
+
+            link = article.get("link") or article.get("url")
+            if not link:
+                continue
+
+            art_row = sb_query_article_by_url(link)
+            if not art_row or not art_row.get("id"):
+                continue
+
+            n = sb_save_article_members(art_row["id"], found)
+            total_saved += n
+        except Exception as exc:
+            logging.debug(
+                "[MEMBER-REL] skip '%s': %s",
+                (article.get("title") or "")[:50], exc,
+            )
+
+    return total_saved
+
+
+# =====================================================
+# MAIN
+# =====================================================
+def main(seed_only: bool = False, skip_supabase: bool = False):
     print_banner()
+
+    # =====================================================
+    # SEED SUPABASE (master data + members)
+    # =====================================================
+    if _SUPABASE_ENABLED and not skip_supabase:
+        try:
+            console.print("[cyan]🌱 Seed master data...[/cyan]")
+            sb_seed_master()
+            console.print("[green]✅ Siap[/green]\n")
+        except Exception as exc:
+            console.print(f"[yellow]⚠️ Seed gagal: {exc}[/yellow]\n")
+
+        if _MEMBERS_ENABLED:
+            try:
+                console.print("[cyan]👥 Seed anggota DPRD...[/cyan]")
+                mstats = sb_seed_members()
+                console.print(
+                    f"[green]✅ {mstats.get('upserted', 0)} anggota ter-seed[/green]\n"
+                )
+            except Exception as exc:
+                console.print(f"[yellow]⚠️ Seed members gagal: {exc}[/yellow]\n")
+
+    if seed_only:
+        return
+
+    use_supabase = _SUPABASE_ENABLED and not skip_supabase
+    use_members = use_supabase and _MEMBERS_ENABLED
+
     all_results = []
     output_articles = []
-    seen_exact_urls = set()
+    seen_urls = set()
+    total_db_saved = 0
+    total_member_relations = 0
 
     total_sources = len(SOURCES)
     console.print(
-        f"\n[bold cyan]🔍 Scraping {total_sources} sumber...[/bold cyan]\n"
+        f"\n[bold cyan]🔍 Scraping [yellow]{total_sources}[/yellow] sumber "
+        f"(TANPA BATASAN halaman)...[/bold cyan]"
     )
+    if FETCH_DETAIL_ENABLED:
+        console.print("[dim]Detail fetch: AKTIF — estimasi 30-90 menit[/dim]\n")
+    else:
+        console.print("[dim]Detail fetch: NONAKTIF — estimasi 2-5 menit[/dim]\n")
 
+    # =====================================================
+    # LOOP SUMBER
+    # =====================================================
     for i, src in enumerate(SOURCES, 1):
+        name = src.get("name", f"src_{i}")
         is_official = src.get("is_official", False)
-        trust = SOURCE_TRUST.get(src["name"], 0.7)
+        trust = SOURCE_TRUST.get(name, 0.7)
 
         console.print(
-            f"[cyan]({i}/{total_sources})[/cyan] "
-            f"[bold]{src['name']}[/bold] — trust: {trust}"
+            f"\n[cyan]({i}/{total_sources})[/cyan] "
+            f"[bold]{name}[/bold] [dim](trust: {trust:.2f})[/dim]"
         )
 
+        # --- Scrape ---
         try:
-            result = fetch_source(src, fetch_detail_enabled=FETCH_DETAIL_ENABLED)
+            result = fetch_source(
+                src,
+                fetch_detail_enabled=FETCH_DETAIL_ENABLED,
+                persist=False,
+            )
         except Exception as exc:
-            logging.exception("Gagal scraping sumber %s", src["name"])
+            logging.exception("Scrape gagal: %s", name)
             result = {
-                "source": src["name"], "status": "error", "count": 0,
-                "articles": [], "error": str(exc),
+                "source": name, "status": "error", "count": 0,
+                "articles": [], "error": str(exc), "db_saved": 0,
             }
 
-        raw_articles = result.get("articles", [])
+        raw = result.get("articles", [])
         if is_official:
-            articles = (
-                raw_articles[:MAX_ARTICLES_OFFICIAL]
-                if MAX_ARTICLES_OFFICIAL else raw_articles
-            )
+            articles = raw[:MAX_ARTICLES_OFFICIAL] if MAX_ARTICLES_OFFICIAL else raw
         else:
-            articles = (
-                raw_articles[:MAX_ARTICLES_MEDIA]
-                if MAX_ARTICLES_MEDIA else raw_articles
-            )
+            articles = raw[:MAX_ARTICLES_MEDIA] if MAX_ARTICLES_MEDIA else raw
 
+        # --- Filter + enrich + sentiment ---
         try:
             filtered = filter_articles(
                 articles,
                 is_official=is_official,
                 source_weight=trust,
-                source_name=src.get("name", ""),
+                source_name=name,
                 source_url=src.get("url", ""),
             )
             filtered = add_sentiment_to_articles(filtered)
         except Exception as exc:
-            logging.exception("Filter/sentimen gagal untuk %s", src["name"])
+            logging.exception("Filter gagal: %s", name)
             filtered = []
-            result["error"] = (result.get("error") or "") + f" filter/sentimen: {exc}"
+            result["error"] = (result.get("error") or "") + f" filter: {exc}"
 
         result["articles"] = articles
         result["filtered"] = filtered
-        # A source can produce listing articles while detail extraction remains partial.
-        # Preserve this as a warning instead of showing a misleading full-success icon.
-        qualities = [str(a.get("content_quality") or "") for a in articles]
-        if result.get("status") == "ok" and any(q in {"ringkasan_saja", "kosong"} for q in qualities):
-            result["status"] = "partial"
-            fallback_n = qualities.count("ringkasan_saja")
-            empty_n = qualities.count("kosong")
-            result["error"] = f"Konten tidak seluruhnya lengkap: {fallback_n} ringkasan saja, {empty_n} kosong"
         result["is_official"] = is_official
         result["trust"] = trust
-        result.setdefault("source", src["name"])
+        result.setdefault("source", name)
         result.setdefault("status", "ok")
-        result.setdefault("count", len(raw_articles))
+        result.setdefault("count", len(raw))
+
+        # --- Persist ke Supabase (BATCH) ---
+        db_saved = 0
+        if use_supabase and filtered:
+            try:
+                sb_stats = persist_batch_to_supabase(filtered, src)
+                db_saved = sb_stats.get("saved", 0)
+                total_db_saved += db_saved
+                console.print(
+                    f"    💾 DB: [cyan]{db_saved}[/cyan] saved, "
+                    f"[yellow]{sb_stats.get('skipped', 0)}[/yellow] skip, "
+                    f"[red]{sb_stats.get('errors', 0)}[/red] err"
+                )
+            except Exception as exc:
+                logging.error("Persist gagal: %s: %s", name, exc)
+
+        # --- Simpan relasi artikel → anggota ---
+        member_relations_saved = 0
+        if use_members and filtered:
+            try:
+                member_relations_saved = _save_member_relations(filtered, name)
+                total_member_relations += member_relations_saved
+            except Exception as exc:
+                logging.error("Save article_members gagal: %s: %s", name, exc)
+
+        if member_relations_saved > 0:
+            console.print(
+                f"    👥 Relasi anggota: [cyan]{member_relations_saved}[/cyan] tersimpan"
+            )
+
+        result["db_saved"] = db_saved
+        result["member_relations"] = member_relations_saved
         all_results.append(result)
 
+        # --- Checkpoint JSON per sumber ---
         source_added = 0
         for article in filtered:
-            converted = _to_result_article(article, src["name"])
-            url = converted["url"]
-
-            # URL kosong tidak bisa diidentifikasi secara andal untuk deduplikasi.
-            if not converted["judul"] or not url:
+            conv = _to_result_article(article, name)
+            if not conv["judul"] or not conv["url"]:
                 continue
-            # Sesuai kebutuhan: hanya URL yang PERSIS sama yang dianggap duplikat.
-            if url in seen_exact_urls:
+            if conv["url"] in seen_urls:
                 continue
-            seen_exact_urls.add(url)
-            output_articles.append(converted)
+            seen_urls.add(conv["url"])
+            output_articles.append(conv)
             source_added += 1
 
         console.print(
-            f"    → scraped: {len(raw_articles)}, "
-            f"lolos: [green]{len(filtered)}[/green], "
-            f"ditambahkan ke JSON: {source_added}"
+            f"    → scraped: {len(raw)}, filter: [green]{len(filtered)}[/green], "
+            f"JSON+: {source_added}, DB: {db_saved}"
+            + (f", relasi: {member_relations_saved}" if member_relations_saved else "")
         )
-
-        # Checkpoint format hasil-1.json setelah tiap sumber.
         _write_json("hasil_dprd_kuningan.json", output_articles)
-        console.print(
-            f"    💾 Checkpoint: {len(output_articles)} artikel tersimpan"
-        )
 
-    _print_source_summary(all_results)
+    # =====================================================
+    # RINGKASAN SUMBER
+    # =====================================================
+    console.print("\n" + "=" * 70)
+    t = Table(title="📡 Ringkasan Sumber", show_lines=False, expand=True)
+    t.add_column("Sumber", overflow="fold")
+    t.add_column("Status", justify="center")
+    t.add_column("Scraped", justify="right")
+    t.add_column("Filter", justify="right", style="green")
+    t.add_column("DB", justify="right", style="cyan")
+    t.add_column("Relasi", justify="right", style="magenta")
+    t.add_column("Error", style="red", overflow="fold")
+    for r in all_results:
+        st = {"ok": "✅", "partial": "⚠️", "error": "❌"}.get(r.get("status"), "?")
+        t.add_row(
+            r.get("source", "?")[:30], st,
+            str(r.get("count", 0)),
+            str(len(r.get("filtered", []))),
+            str(r.get("db_saved", 0)),
+            str(r.get("member_relations", 0)),
+            (r.get("error") or "-")[:30],
+        )
+    console.print(t)
+
+    # =====================================================
+    # STATS SUPABASE
+    # =====================================================
+    if use_supabase:
+        try:
+            console.print("\n[cyan]📊 Stats DB...[/cyan]")
+            db = sb_query_stats()
+            bs = db.get("by_status", {})
+            console.print(
+                f"  AUTO: {bs.get('AUTO_PUBLISHED', 0)} | "
+                f"PENDING: {bs.get('PENDING_REVIEW', 0)} | "
+                f"DISCARD: {bs.get('DISCARDED', 0)}"
+            )
+        except Exception as exc:
+            logging.debug("Stats DB gagal: %s", exc)
+
+    # =====================================================
+    # STATS LOKAL
+    # =====================================================
     stats = compute_stats(all_results)
     print_stats_panel(stats)
 
-    sent_total = sum(stats["sentiments"].values())
-    console.print(
-        f"\n[bold green]✅ Validasi statistik:[/bold green] "
-        f"total={stats['total']} = resmi={stats['official_count']} + "
-        f"media={stats['media_count']}"
-    )
-    if sent_total == stats["total"]:
-        console.print(
-            f"[bold green]✅ Sentimen:[/bold green] "
-            f"positif={stats['sentiments']['positif']} + "
-            f"negatif={stats['sentiments']['negatif']} + "
-            f"netral={stats['sentiments']['netral']} = {sent_total}"
-        )
-    else:
-        console.print(
-            f"[bold yellow]⚠️ Sentimen tidak konsisten:[/bold yellow] "
-            f"sentiments={sent_total}, total={stats['total']}"
-        )
-
-    # Preview terminal tetap dipertahankan.
-    for r in all_results:
-        if r.get("is_official") and r.get("filtered"):
-            console.rule(
-                f"[bold green]🏛️ {r['source']} "
-                f"(RESMI — {len(r['filtered'])} artikel)[/bold green]"
-            )
-            for idx, art in enumerate(r["filtered"], 1):
-                print_article_premium(art, idx)
-
-    for r in all_results:
-        if not r.get("is_official") and r.get("filtered"):
-            console.rule(
-                f"[bold magenta]📰 {r['source']} "
-                f"({len(r['filtered'])} artikel)[/bold magenta]"
-            )
-            for idx, art in enumerate(r["filtered"], 1):
-                print_article_premium(art, idx)
-
-    print_summary_table(all_results)
-
+    # =====================================================
+    # EXPORT
+    # =====================================================
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
     json_path = f"hasil_dprd_kuningan_{stamp}.json"
     html_path = f"hasil_dprd_kuningan_{stamp}.html"
     stats_path = f"statistik_dprd_kuningan_{stamp}.json"
 
-    # File JSON utama: array datar dengan 7 field seperti hasil-1.json.
     _write_json(json_path, output_articles)
     _write_json("hasil_dprd_kuningan.json", output_articles)
 
-    # Statistik dipisah agar tidak merusak skema JSON artikel.
     with open(stats_path, "w", encoding="utf-8") as f:
-        json.dump({"stats": stats, "sources": all_results},
-                  f, ensure_ascii=False, indent=2)
+        json.dump(
+            {
+                "stats": stats,
+                "sources": all_results,
+                "supabase": {
+                    "enabled": use_supabase,
+                    "total_db_saved": total_db_saved,
+                    "total_member_relations": total_member_relations,
+                },
+            },
+            f,
+            ensure_ascii=False,
+            indent=2,
+        )
 
-    exported = export_html(all_results, stats, html_path)
-    console.print(f"\n💾 JSON artikel: [bold]{json_path}[/bold]")
-    console.print("💾 JSON artikel terbaru: [bold]hasil_dprd_kuningan.json[/bold]")
-    console.print(f"📊 Statistik: [bold]{stats_path}[/bold]")
-    console.print(f"🌐 HTML: [bold]{html_path}[/bold] ({exported} artikel)")
-    console.print(f"📰 Artikel unik berdasarkan URL persis: {len(output_articles)}")
+    try:
+        exported = export_html(all_results, stats, html_path)
+    except Exception as exc:
+        console.print(f"[yellow]⚠️ Export HTML gagal: {exc}[/yellow]")
+        exported = 0
+
+    # =====================================================
+    # FINAL SUMMARY
+    # =====================================================
+    console.print("\n[bold green]🎉 SELESAI![/bold green]")
+    console.print(f"💾 JSON: {json_path}")
+    console.print(f"📊 Stats: {stats_path}")
+    console.print(f"🌐 HTML: {html_path} ({exported} artikel)")
+    console.print(f"📰 Total artikel unik: {len(output_articles)}")
+    if use_supabase:
+        console.print(
+            f"🗄️ Tersimpan Supabase: [cyan]{total_db_saved}[/cyan] artikel baru"
+        )
+    if use_members and total_member_relations > 0:
+        console.print(
+            f"👥 Relasi anggota: [cyan]{total_member_relations}[/cyan] total "
+            f"(dari {len(SOURCES)} sumber)"
+        )
 
 
 if __name__ == "__main__":
-    main()
+    seed_only = "--seed" in sys.argv
+    skip_supabase = "--no-supabase" in sys.argv
+    main(seed_only=seed_only, skip_supabase=skip_supabase)

@@ -1,18 +1,26 @@
-"""Fetcher & parser HTML — v5 HTTP-only.
+"""Fetcher & parser HTML — v9 FINAL FIXED.
 
-- HTTP requests biasa, tanpa browser automation atau challenge-bypass client.
-- Verifikasi TLS tetap aktif; challenge/WAF didiagnosis, bukan dilewati.
-- Snapshot HTML lokal memberi fallback transparan dengan status partial.
-- Ekstraksi gambar WordPress/JNews dan feed/API terstruktur tetap didukung.
+Perbaikan kunci v9:
+- FIX UTAMA: deteksi & recovery binary garbage (gzip/brotli tidak ter-decompress)
+- safe_get() retry 2x dengan verifikasi content encoding
+- Manual gzip decompress fallback jika requests gagal decompress
+- Challenge detection toleran (hanya trigger untuk challenge eksplisit)
+- _FETCH_DIAGNOSTICS benar-benar di-populate
+- Tambah debug_fetch() untuk diagnosa per-URL
+- Structured feed (API/RSS) diprioritaskan SEBELUM HTML scraping
+- Header tidak lagi set Accept-Encoding manual
 """
+from __future__ import annotations
+
 import json
 import logging
 import re
 import socket
-import tempfile
 import time
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import (
+    urljoin, urlparse, parse_qsl, urlencode, urlsplit, urlunsplit,
+)
 
 import requests
 from bs4 import BeautifulSoup
@@ -22,7 +30,20 @@ from config import (
     HEADERS, HEADERS_EXTENDED, REQUEST_TIMEOUT, BULAN_ID,
 )
 
+# ===== SUPABASE INTEGRATION (opsional) =====
+try:
+    from supabase_client import save_articles_batch as _sb_save_batch
+    _SUPABASE_ENABLED = True
+except ImportError:
+    _SUPABASE_ENABLED = False
+    _sb_save_batch = None
+
 log = logging.getLogger("scraper")
+
+# Kurangi noise HTTPX/urllib3
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("urllib3").setLevel(logging.WARNING)
 
 _IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".bmp")
 
@@ -63,19 +84,15 @@ ARTICLE_LINK_HINTS = re.compile(
 )
 
 COOKIES_FILE = Path("cookies.json")
-_COOKIE_CACHE: dict[str, dict] = {}
-# Ringkasan penyebab fetch terakhir per URL, untuk log error yang bisa ditindaklanjuti.
-_FETCH_DIAGNOSTICS: dict[str, list[str]] = {}
-# Host-level cache: avoid repeatedly retrying URLs on the same invalid TLS endpoint.
-_TLS_FAILED_HOSTS: set[str] = set()
+_COOKIE_CACHE: dict = {}
+_FETCH_DIAGNOSTICS: dict = {}
+_TLS_FAILED_HOSTS: set = set()
 
 
 def _record_fetch_error(url: str, message: str) -> None:
-    """Simpan alasan kegagalan tanpa membuat satu sumber menghentikan scraper."""
     messages = _FETCH_DIAGNOSTICS.setdefault(url, [])
     if message and message not in messages:
         messages.append(message[:240])
-    # Hindari pertumbuhan memori tak terbatas pada proses panjang.
     if len(_FETCH_DIAGNOSTICS) > 500:
         oldest = next(iter(_FETCH_DIAGNOSTICS))
         if oldest != url:
@@ -83,7 +100,7 @@ def _record_fetch_error(url: str, message: str) -> None:
 
 
 # =====================================================
-# Helper — deteksi & fetch
+# Helper — deteksi
 # =====================================================
 def _is_navigation_text(text: str) -> bool:
     t = text.lower().strip()
@@ -94,14 +111,10 @@ def _is_navigation_text(text: str) -> bool:
 
 
 def _is_challenge_page(html: str) -> bool:
-    """Detect challenge/WAF pages without confusing normal scripts with challenges.
-
-    Some challenge HTML is large, so length is not a reliable exemption. Conversely,
-    common JS names such as ``challenge-platform`` can appear in legitimate pages;
-    strong messages are combined with lack of article structure before classifying.
-    """
+    """Deteksi challenge page — HANYA trigger untuk challenge eksplisit."""
     if not html:
         return True
+
     low = html.lower()
     soup = BeautifulSoup(html, "lxml")
     title = (soup.title.get_text(" ", strip=True) if soup.title else "").lower()
@@ -110,6 +123,8 @@ def _is_challenge_page(html: str) -> bool:
         "article, .entry-title, .jeg_post_title, .post-title, "
         ".media-title, .headline-title, .fl-post-title, .card-title"
     )
+
+    # Marker challenge yang unmistakable
     unmistakable = (
         "just a moment...", "checking your browser", "cf-browser-verification",
         "please complete the security check", "verify you are human",
@@ -118,15 +133,7 @@ def _is_challenge_page(html: str) -> bool:
     if any(marker in low for marker in unmistakable):
         return True
 
-    explicit_markers = (
-        "attention required! | cloudflare", "cloudflare ray id", "incapsula incident id",
-        "sucuri website firewall", "your request has been blocked",
-        "access denied - security", "bot verification", "browser verification",
-    )
-    # Several local government/news sites return this lightweight interstitial to
-    # non-browser clients. It is not an article listing and should not be reported as
-    # a selector mismatch. Only classify it when the page has no recognizable article
-    # structure, so an article discussing the phrase is not misclassified.
+    # Wait title (halaman perantara)
     wait_title = any(term in title for term in (
         "mohon tunggu sebentar", "sedang memeriksa browser", "please wait",
         "harap tunggu", "sedang memuat halaman",
@@ -134,16 +141,26 @@ def _is_challenge_page(html: str) -> bool:
     if wait_title and not article_nodes:
         return True
 
+    # Explicit markers + no articles
+    explicit_markers = (
+        "attention required! | cloudflare", "cloudflare ray id",
+        "incapsula incident id", "sucuri website firewall",
+        "your request has been blocked", "access denied - security",
+        "bot verification", "browser verification",
+    )
     title_is_security = any(term in title for term in (
-        "access denied", "attention required", "security check", "verify you are human",
-        "unusual traffic", "request blocked", "robot check", "just a moment",
-        "mohon tunggu sebentar", "please wait",
+        "access denied", "attention required", "security check",
+        "verify you are human", "unusual traffic", "request blocked",
+        "robot check", "just a moment",
     ))
     body_is_security = any(term in body_text for term in (
         "complete the security check", "verify that you are human",
         "request rejected by security policy", "automated requests are not allowed",
     ))
-    if not article_nodes and (title_is_security or body_is_security or any(m in low for m in explicit_markers)):
+    if not article_nodes and (
+        title_is_security or body_is_security
+        or any(m in low for m in explicit_markers)
+    ):
         return True
     return False
 
@@ -174,7 +191,7 @@ def _load_cookies(domain: str) -> dict:
         _COOKIE_CACHE[domain] = {}
         return {}
     raw = data.get(domain)
-    cookies: dict[str, str] = {}
+    cookies = {}
     if isinstance(raw, list):
         for c in raw:
             if isinstance(c, dict) and "name" in c and "value" in c:
@@ -185,44 +202,29 @@ def _load_cookies(domain: str) -> dict:
     return cookies
 
 
-def _wrap_response(status_code: int, text: str, url: str, headers: dict) -> requests.Response:
-    r = requests.Response()
-    r.status_code = status_code
-    r._content = text.encode("utf-8", errors="replace")
-    r.url = url
-    try:
-        r.headers.update(headers)
-    except Exception:
-        pass
-    r.encoding = "utf-8"
-    return r
-
-
+# =====================================================
+# safe_get — DENGAN VERIFIKASI ENCODING
+# =====================================================
 def safe_get(url: str):
-    """Ambil URL menggunakan HTTP biasa saja (requests), tanpa browser automation.
+    """Fetch URL dengan HTTP biasa, verifikasi encoding, retry, dan challenge detection."""
+    if not url or not url.startswith(("http://", "https://")):
+        _record_fetch_error(url, "URL tidak valid")
+        return None
 
-    TLS tetap diverifikasi. Jika server mengembalikan challenge/WAF atau status
-    penolakan, hentikan percobaan untuk URL tersebut dan catat alasan yang jelas.
-    Retry hanya untuk gangguan sementara, bukan untuk challenge, 403, 404, atau TLS.
-    """
-    _FETCH_DIAGNOSTICS[url] = []
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     domain = parsed.netloc
 
     if host and host in _TLS_FAILED_HOSTS:
-        reason = (
-            f"Host {host} sebelumnya gagal verifikasi sertifikat TLS; dilewati. "
-            "Periksa CA bundle atau rantai sertifikat server. Verifikasi TLS tetap aktif."
-        )
+        reason = f"Host {host} sebelumnya gagal verifikasi TLS; dilewati."
         _record_fetch_error(url, reason)
-        log.error("FETCH TLS DILEWATI | url=%s | penyebab=%s", url, reason)
+        log.error("FETCH TLS DILEWATI | url=%s | %s", url, reason)
         return None
 
     if _is_dns_dead(url):
-        reason = f"DNS tidak resolve untuk host {domain}; cek domain, DNS, atau koneksi internet"
+        reason = f"DNS tidak resolve untuk host {domain}"
         _record_fetch_error(url, reason)
-        log.error("FETCH GAGAL | url=%s | penyebab=%s", url, reason)
+        log.error("FETCH GAGAL | url=%s | %s", url, reason)
         return None
 
     cookies = _load_cookies(domain)
@@ -230,7 +232,7 @@ def safe_get(url: str):
     session.headers.update(HEADERS_EXTENDED or HEADERS)
     if cookies:
         session.cookies.update(cookies)
-        log.info("HTTP requests menggunakan %s cookie yang disediakan pengguna untuk %s", len(cookies), domain)
+        log.info("HTTP requests menggunakan %s cookie untuk %s", len(cookies), domain)
 
     last_reason = "tidak ada respons valid"
     try:
@@ -248,7 +250,6 @@ def safe_get(url: str):
                     last_reason = f"HTTP {status} {response.reason or ''}".strip()
                     _record_fetch_error(url, last_reason)
                     log.warning("HTTP gagal | url=%s | status=%s", url, status)
-                    # Status permanen: jangan ulang permintaan yang pasti tidak akan membantu.
                     if status in (401, 403, 404, 410, 451):
                         return None
                     if status < 500 or attempt == 1:
@@ -256,7 +257,9 @@ def safe_get(url: str):
                     time.sleep(1.0)
                     continue
 
-                if not response.text:
+                # === FIX UTAMA: Verifikasi encoding & content ===
+                raw_bytes = response.content
+                if not raw_bytes:
                     last_reason = "HTTP 200 tetapi body kosong"
                     _record_fetch_error(url, last_reason)
                     if attempt == 0:
@@ -264,16 +267,135 @@ def safe_get(url: str):
                         continue
                     return None
 
+                # Pastikan encoding di-set dengan benar
+                try:
+                    if response.encoding is None or response.encoding.lower() in (
+                        "iso-8859-1", "latin-1"
+                    ):
+                        ct = response.headers.get("Content-Type", "")
+                        m = re.search(r"charset=([\w-]+)", ct, re.I)
+                        if m:
+                            response.encoding = m.group(1)
+                        else:
+                            response.encoding = "utf-8"
+
+                    text = response.text
+                except Exception as exc:
+                    last_reason = f"gagal decode response: {exc}"
+                    _record_fetch_error(url, last_reason)
+                    log.error("DECODE GAGAL | url=%s | %s", url, last_reason)
+                    return None
+
+                # Deteksi binary garbage (compressed tidak ter-decompress)
+                sample = text[:2000]
+                printable_ratio = sum(
+                    1 for c in sample if c.isprintable() or c in "\n\r\t"
+                ) / max(len(sample), 1)
+
+                if printable_ratio < 0.85:
+                    content_encoding = response.headers.get("Content-Encoding", "none")
+                    last_reason = (
+                        f"Response tampak binary/compressed mentah "
+                        f"(printable={printable_ratio:.2%}, "
+                        f"Content-Encoding={content_encoding}). "
+                        f"Fix: pip install brotli"
+                    )
+                    _record_fetch_error(url, last_reason)
+                    log.error(
+                        "FETCH GARBAGE | url=%s | %s | bytes=%s",
+                        url, last_reason, len(raw_bytes),
+                    )
+
+                    # Coba manual decompress untuk gzip
+                    enc_lower = content_encoding.lower()
+                    recovered = False
+                    if enc_lower in ("gzip", "x-gzip"):
+                        try:
+                            import gzip
+                            decompressed = gzip.decompress(raw_bytes)
+                            text = decompressed.decode("utf-8", errors="replace")
+                            log.info("Manual gzip decompress OK untuk %s", url)
+                            recovered = True
+                        except Exception as exc2:
+                            log.error("Manual gzip gagal: %s", exc2)
+                    elif enc_lower == "br":
+                        try:
+                            import brotli
+                            decompressed = brotli.decompress(raw_bytes)
+                            text = decompressed.decode("utf-8", errors="replace")
+                            log.info("Manual brotli decompress OK untuk %s", url)
+                            recovered = True
+                        except ImportError:
+                            log.error(
+                                "Brotli tidak terinstall! Jalankan: pip install brotli"
+                            )
+                        except Exception as exc2:
+                            log.error("Manual brotli gagal: %s", exc2)
+                    elif enc_lower == "deflate":
+                        try:
+                            import zlib
+                            decompressed = zlib.decompress(raw_bytes)
+                            text = decompressed.decode("utf-8", errors="replace")
+                            log.info("Manual deflate decompress OK untuk %s", url)
+                            recovered = True
+                        except Exception as exc2:
+                            log.error("Manual deflate gagal: %s", exc2)
+
+                    if recovered:
+                        response._content = text.encode("utf-8", errors="replace")
+                        response.encoding = "utf-8"
+                    else:
+                        return None
+
+                else:
+                    if text != response.text:
+                        response._content = text.encode("utf-8", errors="replace")
+                        response.encoding = "utf-8"
+
+                # Cek challenge page
                 if _is_challenge_page(response.text):
                     title_soup = BeautifulSoup(response.text, "lxml")
                     title = _txt(title_soup.title) or "(tanpa title)"
                     last_reason = (
-                        "HTTP 200 tetapi server mengirim halaman perantara/verifikasi, "
-                        f"bukan konten artikel (title={title[:100]!r}). "
-                        "HTTP biasa tidak dapat mengambil data dari respons ini."
+                        f"HTTP 200 tetapi halaman perantara/verifikasi "
+                        f"(title={title[:100]!r})"
                     )
                     _record_fetch_error(url, last_reason)
-                    log.warning("FETCH DITAHAN HALAMAN PERANTARA | url=%s | %s", url, last_reason)
+                    log.warning("FETCH DITAHAN | url=%s | %s", url, last_reason)
+                    return None
+
+                # Validasi final: harus ada tag HTML
+                                # Validasi final: HTML/XML/JSON semuanya valid
+                final_text = response.text.strip()
+                if final_text.startswith("\ufeff"):
+                    final_text = final_text.lstrip("\ufeff")
+
+                content_type = (response.headers.get("Content-Type", "") or "").lower()
+                is_json = (
+                    "json" in content_type
+                    or final_text.startswith("[")
+                    or final_text.startswith("{")
+                )
+                is_xml = (
+                    "xml" in content_type
+                    or final_text.startswith("<?xml")
+                    or final_text.startswith("<rss")
+                    or final_text.startswith("<feed")
+                )
+                is_html = (
+                    "html" in content_type
+                    or "<" in final_text[:500]
+                    or "<" in final_text[-500:]
+                )
+
+                if not (is_html or is_json or is_xml):
+                    last_reason = (
+                        f"response bukan HTML/XML/JSON valid "
+                        f"(Content-Type={content_type}, "
+                        f"first={final_text[:50]!r})"
+                    )
+                    _record_fetch_error(url, last_reason)
+                    log.error("FETCH NOT-VALID | url=%s | %s", url, last_reason)
                     return None
 
                 return response
@@ -288,7 +410,10 @@ def safe_get(url: str):
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
                 last_reason = f"{type(exc).__name__}: {str(exc)[:180]}"
                 _record_fetch_error(url, last_reason)
-                log.warning("HTTP koneksi bermasalah | url=%s | percobaan=%s/2 | %s", url, attempt + 1, last_reason)
+                log.warning(
+                    "HTTP koneksi | url=%s | percobaan=%s/2 | %s",
+                    url, attempt + 1, last_reason,
+                )
                 if attempt == 0:
                     time.sleep(1.0)
                     continue
@@ -339,22 +464,14 @@ def _derive_title_from_url(url: str) -> str:
 
 
 # =====================================================
-# ✅ FIX: Ekstrak gambar WordPress total
+# Ekstraksi gambar
 # =====================================================
 def _extract_image(tag, base_url: str):
-    """
-    Ekstrak URL gambar dari tag <img> — v6 (fix WP total).
-    Urutan prioritas:
-      1. data-src / data-lazy-src / data-original / data-lazy / dll
-      2. srcset / data-srcset (ambil resolusi terbesar)
-      3. src biasa
-      4. background-image di style tag itu sendiri
-      5. background-image di parent
-    """
+    """Ekstrak URL gambar dari tag <img> dengan prioritas lazy-load."""
     if tag is None:
         return None
 
-    # === 1. Semua atribut lazy-load WordPress ===
+    # 1. Lazy-load attributes
     lazy_attrs = (
         "data-src", "data-lazy-src", "data-original", "data-lazy",
         "data-url", "data-image", "data-img", "data-original-src",
@@ -367,11 +484,10 @@ def _extract_image(tag, base_url: str):
             if u:
                 return u
 
-    # === 2. srcset & data-srcset (ambil resolusi terbesar) ===
+    # 2. srcset
     for attr in ("srcset", "data-srcset"):
         srcset = tag.get(attr)
         if srcset:
-            # Format: "url1 300w, url2 1024w, url3 1080w"
             candidates = []
             for part in srcset.split(","):
                 part = part.strip()
@@ -381,7 +497,6 @@ def _extract_image(tag, base_url: str):
                 if not pieces:
                     continue
                 url_part = pieces[0]
-                # Ambil bobot (misal "1080w" → 1080)
                 weight = 0
                 for p in pieces[1:]:
                     if p.endswith("w"):
@@ -396,20 +511,19 @@ def _extract_image(tag, base_url: str):
                             weight = 0
                 candidates.append((weight, url_part))
             if candidates:
-                # Ambil yang terbesar
                 candidates.sort(key=lambda x: x[0], reverse=True)
                 u = _normalize_url(candidates[0][1], base_url)
                 if u:
                     return u
 
-    # === 3. src biasa ===
+    # 3. src biasa
     src = tag.get("src")
     if src:
         s_low = src.lower().split("?")[0]
         if any(s_low.endswith(e) for e in _IMAGE_EXT):
             return _normalize_url(src, base_url)
 
-    # === 4. Background-image di style tag itu sendiri ===
+    # 4. Background-image di style
     style = tag.get("style") or ""
     m = re.search(
         r"background(?:-image)?\s*:\s*url\(['\"]?([^'\")]+)['\"]?\)",
@@ -418,7 +532,7 @@ def _extract_image(tag, base_url: str):
     if m:
         return _normalize_url(m.group(1).strip(), base_url)
 
-    # === 5. Background-image di parent ===
+    # 5. Background di parent
     parent = tag.parent
     if parent and getattr(parent, "get", None):
         pstyle = parent.get("style") or ""
@@ -438,7 +552,7 @@ BAD_IMAGE_HINTS = (
 )
 
 
-def _is_usable_article_image(url: str | None) -> bool:
+def _is_usable_article_image(url) -> bool:
     if not url:
         return False
     value = str(url).strip().lower()
@@ -450,7 +564,7 @@ def _is_usable_article_image(url: str | None) -> bool:
     return any(path.endswith(ext) for ext in _IMAGE_EXT)
 
 
-def _image_from_meta(soup: BeautifulSoup, base_url: str) -> str | None:
+def _image_from_meta(soup: BeautifulSoup, base_url: str):
     for selector, attr in (
         ("meta[property='og:image']", "content"),
         ("meta[property='og:image:secure_url']", "content"),
@@ -465,10 +579,9 @@ def _image_from_meta(soup: BeautifulSoup, base_url: str) -> str | None:
     return None
 
 
-def _extract_all_images_from_soup(soup: BeautifulSoup, base_url: str) -> list[str]:
-    """Ambil gambar artikel dengan prioritas metadata dan area konten, bukan avatar/sidebar."""
-    images: list[str] = []
-    seen: set[str] = set()
+def _extract_all_images_from_soup(soup: BeautifulSoup, base_url: str) -> list:
+    images = []
+    seen = set()
 
     def add(candidate):
         if not _is_usable_article_image(candidate) or candidate in seen:
@@ -476,10 +589,8 @@ def _extract_all_images_from_soup(soup: BeautifulSoup, base_url: str) -> list[st
         seen.add(candidate)
         images.append(candidate)
 
-    # Metadata biasanya menunjuk featured image yang tepat.
     add(_image_from_meta(soup, base_url))
 
-    # Area artikel diprioritaskan agar logo, avatar penulis, dan sidebar tidak terambil.
     selectors = (
         ".bs-blog-thumb img", "img.wp-post-image", ".post-thumbnail img",
         ".td-post-featured-image img", ".entry-thumb img",
@@ -493,18 +604,26 @@ def _extract_all_images_from_soup(soup: BeautifulSoup, base_url: str) -> list[st
             nodes = []
         for node in nodes:
             classes = " ".join(node.get("class", [])).lower()
-            parent_classes = " ".join(node.parent.get("class", []) if getattr(node.parent, "get", None) else []).lower()
-            if any(x in classes + " " + parent_classes for x in ("avatar", "author", "logo", "related", "sidebar", "widget")):
+            parent_classes = " ".join(
+                node.parent.get("class", [])
+                if getattr(node.parent, "get", None) else []
+            ).lower()
+            if any(
+                x in classes + " " + parent_classes
+                for x in ("avatar", "author", "logo", "related", "sidebar", "widget")
+            ):
                 continue
             add(_extract_image(node, base_url))
             if len(images) >= 10:
                 return images
 
-    # Fallback background-image, tetapi tetap validasi dan batasi jumlah.
     if not images:
         for el in soup.select("[style*='background']"):
             style = el.get("style") or ""
-            match = re.search(r"background(?:-image)?\s*:\s*url\(['\"]?([^'\")]+)['\"]?\)", style, re.I)
+            match = re.search(
+                r"background(?:-image)?\s*:\s*url\(['\"]?([^'\")]+)['\"]?\)",
+                style, re.I,
+            )
             if match:
                 add(_normalize_url(match.group(1).strip(), base_url))
             if len(images) >= 10:
@@ -571,6 +690,7 @@ def _extract_date_from_text(text: str):
 
 
 def _extract_date_from_soup(soup: BeautifulSoup, selectors_detail: dict):
+    # JSON-LD
     for script in soup.find_all("script", type="application/ld+json"):
         try:
             data = json.loads(script.string or "{}")
@@ -595,6 +715,7 @@ def _extract_date_from_soup(soup: BeautifulSoup, selectors_detail: dict):
                                 if date:
                                     return date
 
+    # Meta tags
     for attr, val in [
         ("property", "article:published_time"),
         ("property", "og:updated_time"),
@@ -628,16 +749,11 @@ def _extract_date_from_soup(soup: BeautifulSoup, selectors_detail: dict):
 # =====================================================
 # Parse list page
 # =====================================================
-
-def _pick_article_image(node, base_url: str) -> str | None:
-    """Pilih thumbnail dari container artikel dengan selector spesifik terlebih dahulu."""
-    # Beberapa situs memakai background-image langsung pada kartu (misalnya
-    # Kuningan Jabar Info), bukan elemen <img> di dalamnya.
+def _pick_article_image(node, base_url: str):
     direct = _extract_image(node, base_url)
     if _is_usable_article_image(direct):
         return direct
 
-    # Cari background-image pada anak kartu; beberapa template tidak memakai <img>.
     try:
         styled_nodes = node.select('[style*="background"]')
     except Exception:
@@ -666,14 +782,16 @@ def _pick_article_image(node, base_url: str) -> str | None:
                 return candidate
     return None
 
+
 def _host_key(url: str) -> str:
-    """Kunci host untuk membandingkan www/subdomain media yang sama."""
     host = (urlparse(url).hostname or "").lower().strip(".")
     if host.startswith("www."):
         host = host[4:]
     labels = host.split(".")
-    # Suffix publik dua label yang umum di Indonesia/UK/Australia.
-    multi_suffixes = {"co.id", "go.id", "or.id", "ac.id", "sch.id", "com.au", "co.uk", "com.br"}
+    multi_suffixes = {
+        "co.id", "go.id", "or.id", "ac.id", "sch.id",
+        "com.au", "co.uk", "com.br",
+    }
     if len(labels) >= 3 and ".".join(labels[-2:]) in multi_suffixes:
         return ".".join(labels[-3:])
     return ".".join(labels[-2:]) if len(labels) >= 2 else host
@@ -682,14 +800,24 @@ def _host_key(url: str) -> str:
 def _same_site(url: str, base_url: str) -> bool:
     host = (urlparse(url).hostname or "").lower().removeprefix("www.")
     base_host = (urlparse(base_url).hostname or "").lower().removeprefix("www.")
-    return bool(host and base_host and (host == base_host or host.endswith("." + base_host) or base_host.endswith("." + host) or _host_key(url) == _host_key(base_url)))
+    return bool(
+        host and base_host and (
+            host == base_host
+            or host.endswith("." + base_host)
+            or base_host.endswith("." + host)
+            or _host_key(url) == _host_key(base_url)
+        )
+    )
 
 
 def _is_skip_article_anchor(anchor, url: str, base_url: str) -> bool:
     href_path = urlparse(url).path.rstrip("/")
     base_path = urlparse(base_url).path.rstrip("/")
     txt = (anchor.get("title") or _txt(anchor) or "").strip().lower()
-    if not href_path or href_path == base_path and urlparse(url).query == urlparse(base_url).query:
+    if not href_path or (
+        href_path == base_path
+        and urlparse(url).query == urlparse(base_url).query
+    ):
         return True
     if SKIP_LINK_PATTERNS.search(url):
         return True
@@ -703,7 +831,6 @@ def _is_skip_article_anchor(anchor, url: str, base_url: str) -> bool:
 
 
 def _anchor_candidates(node, link_sel: str, title_sel: str) -> list:
-    """Ambil kandidat link artikel dengan prioritas selector yang diberikan."""
     anchors, seen_ids = [], set()
 
     def add(candidate):
@@ -723,7 +850,6 @@ def _anchor_candidates(node, link_sel: str, title_sel: str) -> list:
                 seen_ids.add(ident)
                 anchors.append(anchor)
 
-    # Jika item sendiri merupakan tag <a> (pola RRI/Radar), tetap diproses.
     add(node)
     try:
         for candidate in node.select(link_sel):
@@ -741,7 +867,6 @@ def _anchor_candidates(node, link_sel: str, title_sel: str) -> list:
     except Exception:
         pass
 
-    # Judul bermakna dan URL artikel lebih diutamakan daripada anchor generik.
     def score(anchor):
         href = anchor.get("href", "")
         label = (anchor.get("title") or _txt(anchor) or "").strip()
@@ -761,7 +886,6 @@ def _title_for_anchor(anchor, item, title_sel: str) -> str:
         "baca selengkapnya", "selengkapnya", "read more", "lanjut baca", "lihat semua",
     }:
         return re.sub(r"\s+", " ", label)
-    # Gunakan judul di heading terdekat dahulu agar tombol baca tidak menjadi judul.
     parent = anchor.find_parent(["h1", "h2", "h3", "h4"])
     if parent:
         candidate = _txt(parent).strip()
@@ -777,13 +901,7 @@ def _title_for_anchor(anchor, item, title_sel: str) -> str:
     return _derive_title_from_url(anchor.get("href", ""))
 
 
-def parse_list_page(html: str, base_url: str, selectors: dict) -> list[dict]:
-    """Parse listing dengan selector spesifik situs plus fallback berbasis judul.
-
-    Halaman daftar yang menggunakan anchor sebagai item, slider clone, maupun tema
-    WordPress/JNews/Bootstrap tetap dapat diproses. Satu item tidak akan gagal hanya
-    karena selector link pertama ternyata tombol navigasi atau logo.
-    """
+def parse_list_page(html: str, base_url: str, selectors: dict) -> list:
     soup = BeautifulSoup(html or "", "lxml")
     item_sel = selectors.get("item") or "article"
     title_sel = selectors.get("title") or "h1, h2, h3, h4"
@@ -796,8 +914,6 @@ def parse_list_page(html: str, base_url: str, selectors: dict) -> list[dict]:
     except Exception:
         items = []
 
-    # Sebagian situs (RRI / Disway) punya link berita sebagai elemen utama, bukan <article>.
-    # Jika selector item tidak ditemukan, proses judul yang benar-benar ada di heading.
     candidate_groups = [(it, True) for it in items]
     if not items:
         try:
@@ -805,11 +921,10 @@ def parse_list_page(html: str, base_url: str, selectors: dict) -> list[dict]:
         except Exception:
             candidate_groups = []
 
-    results: list[dict] = []
-    seen: set[str] = set()
-    base_host = urlparse(base_url).hostname or ""
+    results = []
+    seen = set()
 
-    def append_from(node, strict_item: bool):
+    def append_from(node, strict_item):
         anchors = _anchor_candidates(node, link_sel, title_sel)
         for anchor in anchors:
             href = (anchor.get("href") or "").strip()
@@ -828,15 +943,16 @@ def parse_list_page(html: str, base_url: str, selectors: dict) -> list[dict]:
                 "read more", "lanjut baca", "pengumuman", "berita", "artikel",
             }:
                 continue
-            # Link non-artikel yang bukan selector judul perlu punya bentuk URL artikel.
+
             is_explicit = False
             try:
-                is_explicit = bool(node.select_one(link_sel) is anchor) or bool(node.select_one(title_sel) is anchor)
+                is_explicit = (
+                    bool(node.select_one(link_sel) is anchor)
+                    or bool(node.select_one(title_sel) is anchor)
+                )
             except Exception:
                 pass
             if not ARTICLE_LINK_HINTS.search(url) and not is_explicit:
-                # Slug WordPress/Kuningan Mass tidak memuat /berita/; izinkan bila berada
-                # langsung pada judul artikel yang spesifik.
                 heading = anchor.find_parent(["h1", "h2", "h3", "h4"])
                 if not heading:
                     continue
@@ -848,8 +964,6 @@ def parse_list_page(html: str, base_url: str, selectors: dict) -> list[dict]:
             except Exception:
                 date_node = None
             if date_node:
-                # Teks visual pada situs DPRD punya tanggal benar, sementara datetime-nya
-                # kadang template statis lama; utamakan teks yang tampil.
                 date = _parse_date(_txt(date_node) or date_node.get("datetime") or "")
                 if not date:
                     date = _parse_date(date_node.get("datetime") or "")
@@ -861,8 +975,6 @@ def parse_list_page(html: str, base_url: str, selectors: dict) -> list[dict]:
             except Exception:
                 pass
             if not summary:
-                # Ambil teks paragraf pertama yang bukan judul/tombol; batasi agar tidak
-                # menelan seluruh homepage saat item selector terlalu luas.
                 try:
                     paragraphs = [
                         _txt(p) for p in node.select("p")
@@ -871,6 +983,7 @@ def parse_list_page(html: str, base_url: str, selectors: dict) -> list[dict]:
                     summary = paragraphs[0] if paragraphs else ""
                 except Exception:
                     summary = ""
+
             results.append({
                 "title": title,
                 "link": url,
@@ -879,60 +992,70 @@ def parse_list_page(html: str, base_url: str, selectors: dict) -> list[dict]:
                 "image": image,
             })
             seen.add(url)
-            # Satu item bisa memiliki tombol detail tambahan; ambil satu artikel saja.
             break
 
     for item, strict in candidate_groups:
         append_from(item, strict)
 
-    # Fallback judul untuk kartu yang class-nya berubah atau selector item terlalu ketat.
-    # Ini tetap mengejar anchor di heading, bukan semua link navigasi pada halaman.
-    fallback_nodes = []
+    # Fallback title links
     if not results or selectors.get("fallback_title_links"):
         try:
-            fallback_nodes = soup.select("h1 a[href], h2 a[href], h3 a[href], h4 a[href], .entry-title a[href], .jeg_post_title a[href], .cv-post-title a[href], .headline-title a[href]")
+            fallback_nodes = soup.select(
+                "h1 a[href], h2 a[href], h3 a[href], h4 a[href], "
+                ".entry-title a[href], .jeg_post_title a[href], "
+                ".cv-post-title a[href], .headline-title a[href]"
+            )
         except Exception:
             fallback_nodes = []
-    for anchor in fallback_nodes:
-        href = anchor.get("href", "")
-        url = _normalize_url(href, base_url)
-        if not url or url in seen or not _same_site(url, base_url):
-            continue
-        url_pattern = selectors.get("url_regex")
-        if url_pattern and not re.search(url_pattern, url, re.I):
-            continue
-        if _is_skip_article_anchor(anchor, url, base_url):
-            continue
-        title = (anchor.get("title") or _txt(anchor) or "").strip()
-        if len(title) < 8 or title.lower() in {"baca selengkapnya", "read more", "lanjut baca", "beranda", "home"}:
-            continue
-        # Cari kartu/ancestor terdekat untuk metadata tanpa mengambil seluruh halaman.
-        card = anchor
-        for _ in range(5):
-            parent = getattr(card, "parent", None)
-            if parent is None or getattr(parent, "name", None) in ("body", "html"):
-                break
-            card = parent
-            card_text = _txt(card)
-            if len(card_text) >= len(title) + 25 and len(card_text) <= 2200:
-                break
-        date = None
-        try:
-            date_node = card.select_one(date_sel) or card.select_one("time, .date, .entry-date, .post-date, .tanggal, [class*='date']")
-            if date_node:
-                date = _parse_date(_txt(date_node) or date_node.get("datetime") or "")
-        except Exception:
-            pass
-        try:
-            summary_node = card.select_one(summary_sel)
-            summary = _txt(summary_node) if summary_node else ""
-        except Exception:
-            summary = ""
-        if not summary:
-            summary = next((_txt(x) for x in card.select("p") if len(_txt(x)) > 35), "")
-        results.append({"title": re.sub(r"\s+", " ", title), "link": url, "date": date,
-                        "summary": summary[:500], "image": _pick_article_image(card, base_url)})
-        seen.add(url)
+        for anchor in fallback_nodes:
+            href = anchor.get("href", "")
+            url = _normalize_url(href, base_url)
+            if not url or url in seen or not _same_site(url, base_url):
+                continue
+            url_pattern = selectors.get("url_regex")
+            if url_pattern and not re.search(url_pattern, url, re.I):
+                continue
+            if _is_skip_article_anchor(anchor, url, base_url):
+                continue
+            title = (anchor.get("title") or _txt(anchor) or "").strip()
+            if len(title) < 8 or title.lower() in {
+                "baca selengkapnya", "read more", "lanjut baca", "beranda", "home",
+            }:
+                continue
+            card = anchor
+            for _ in range(5):
+                parent = getattr(card, "parent", None)
+                if parent is None or getattr(parent, "name", None) in ("body", "html"):
+                    break
+                card = parent
+                card_text = _txt(card)
+                if len(card_text) >= len(title) + 25 and len(card_text) <= 2200:
+                    break
+            date = None
+            try:
+                date_node = card.select_one(date_sel) or card.select_one(
+                    "time, .date, .entry-date, .post-date, .tanggal, [class*='date']"
+                )
+                if date_node:
+                    date = _parse_date(_txt(date_node) or date_node.get("datetime") or "")
+            except Exception:
+                pass
+            try:
+                summary_node = card.select_one(summary_sel)
+                summary = _txt(summary_node) if summary_node else ""
+            except Exception:
+                summary = ""
+            if not summary:
+                summary = next(
+                    (_txt(x) for x in card.select("p") if len(_txt(x)) > 35), ""
+                )
+            results.append({
+                "title": re.sub(r"\s+", " ", title),
+                "link": url, "date": date,
+                "summary": summary[:500],
+                "image": _pick_article_image(card, base_url),
+            })
+            seen.add(url)
 
     return results
 
@@ -957,8 +1080,7 @@ def _remove_excluded_elements(soup: BeautifulSoup, exclude_sel: str):
 def _extract_content(soup: BeautifulSoup, selectors_detail: dict) -> str:
     exclude_sel = selectors_detail.get("exclude_selectors", "")
 
-    candidates = selectors_detail.get("content", "").split(",")
-    for sel in candidates:
+    for sel in selectors_detail.get("content", "").split(","):
         sel = sel.strip()
         if not sel:
             continue
@@ -972,22 +1094,17 @@ def _extract_content(soup: BeautifulSoup, selectors_detail: dict) -> str:
         node_copy = BeautifulSoup(str(node), "lxml")
         _remove_excluded_elements(node_copy, exclude_sel)
 
-        paragraphs = []
-        seen_texts = set()
+        paragraphs, seen = [], set()
         for p in node_copy.find_all(["p", "h2", "h3", "li"]):
             t = p.get_text(" ", strip=True)
-            if len(t) < 30:
-                continue
-            if t in seen_texts:
-                continue
-            if _is_navigation_text(t):
+            if len(t) < 30 or t in seen or _is_navigation_text(t):
                 continue
             if t.lower().startswith((
-                "baca juga", "baca:", "lihat juga",
-                "copyright", "©", "menu", "beranda",
+                "baca juga", "baca:", "lihat juga", "copyright", "©",
+                "menu", "beranda",
             )):
                 continue
-            seen_texts.add(t)
+            seen.add(t)
             paragraphs.append(t)
 
         if len(paragraphs) >= 2 and sum(len(p) for p in paragraphs) > 100:
@@ -998,30 +1115,26 @@ def _extract_content(soup: BeautifulSoup, selectors_detail: dict) -> str:
         soup_copy = BeautifulSoup(str(soup), "lxml")
         _remove_excluded_elements(soup_copy, exclude_sel)
 
-        paragraphs = []
-        seen_texts = set()
+        paragraphs, seen = [], set()
         try:
             nodes = soup_copy.select(fallback_sel)
         except Exception:
             nodes = []
         for node in nodes:
             t = node.get_text(" ", strip=True)
-            if len(t) < 50:
+            if len(t) < 50 or t in seen or _is_navigation_text(t):
                 continue
-            if t in seen_texts:
+            if t.lower().startswith((
+                "baca juga", "copyright", "©", "berita terkait",
+            )):
                 continue
-            if _is_navigation_text(t):
-                continue
-            if t.lower().startswith(("baca juga", "copyright", "©", "berita terkait")):
-                continue
-            seen_texts.add(t)
+            seen.add(t)
             paragraphs.append(t)
 
         if len(paragraphs) >= 2 and sum(len(p) for p in paragraphs) > 100:
             return "\n\n".join(paragraphs)
 
-    # Fallback universal untuk situs yang memakai class konten berbeda.
-    # Buat salinan agar navigasi/sidebar tidak mengotori hasil utama.
+    # Generic fallback
     generic_copy = BeautifulSoup(str(soup), "lxml")
     generic_excludes = ", ".join(part for part in (
         exclude_sel,
@@ -1030,6 +1143,7 @@ def _extract_content(soup: BeautifulSoup, selectors_detail: dict) -> str:
         ".comment-list, .breadcrumb, .pagination",
     ) if part)
     _remove_excluded_elements(generic_copy, generic_excludes)
+
     generic_selectors = (
         "article .entry-content", "article .post-content", "article .article-content",
         "article .content", "article", "main .entry-content", "main article",
@@ -1043,14 +1157,15 @@ def _extract_content(soup: BeautifulSoup, selectors_detail: dict) -> str:
             node = None
         if not node:
             continue
-        extracted = []
-        seen = set()
+        extracted, seen = [], set()
         for paragraph in node.find_all(["p", "h2", "h3", "li"]):
             value = paragraph.get_text(" ", strip=True)
             low = value.lower()
             if len(value) < 35 or value in seen or _is_navigation_text(value):
                 continue
-            if low.startswith(("baca juga", "baca selengkapnya", "lihat juga", "copyright", "©")):
+            if low.startswith((
+                "baca juga", "baca selengkapnya", "lihat juga", "copyright", "©",
+            )):
                 continue
             seen.add(value)
             extracted.append(value)
@@ -1071,8 +1186,6 @@ def fetch_detail(url: str, selectors_detail: dict) -> dict:
 
     soup = BeautifulSoup(resp.text, "lxml")
     content = _extract_content(soup, selectors_detail)
-
-    # === Images — pakai extractor WP lengkap ===
     images = _extract_all_images_from_soup(soup, url)
 
     author = None
@@ -1088,17 +1201,14 @@ def fetch_detail(url: str, selectors_detail: dict) -> dict:
     try:
         cat_sel = selectors_detail.get("category") or ".__none__"
         cats = [
-            t for t in (
-                _txt(n).strip()
-                for n in soup.select(cat_sel)
-            ) if t
+            t for t in (_txt(n).strip() for n in soup.select(cat_sel)) if t
         ]
     except Exception:
         pass
 
     detail_error = None if content else (
-        f"halaman berhasil diambil tetapi konten utama tidak cocok dengan selector; "
-        f"title={_txt(soup.title)[:100]!r}, paragraphs={len(soup.select('p'))}"
+        f"konten utama tidak cocok; title={_txt(soup.title)[:100]!r}, "
+        f"paragraphs={len(soup.select('p'))}"
     )
     return {
         "content": content,
@@ -1137,10 +1247,14 @@ def _next_page_url(soup: BeautifulSoup, current_url: str):
         href = a.get("href", "")
         if txt in ("next", "berikutnya", "selanjutnya", "»", "›", "next »", ">"):
             return _normalize_url(href, current_url)
-        # Inilah Kuningan and Potret Kuningan use a visible "Muat Lainnya" link
-        # whose href points to a normal /page/2/ archive. The former logic missed it.
-        if txt in ("muat lainnya", "muat lebih banyak", "load more", "show more", "lihat lainnya"):
-            if re.search(r"/page/\d+/?(?:$|[?#])", href) or re.search(r"[?&](?:paged|page|start)=\d+", href):
+        if txt in (
+            "muat lainnya", "muat lebih banyak", "load more",
+            "show more", "lihat lainnya",
+        ):
+            if (
+                re.search(r"/page/\d+/?(?:$|[?#])", href)
+                or re.search(r"[?&](?:paged|page|start)=\d+", href)
+            ):
                 return _normalize_url(href, current_url)
     return None
 
@@ -1149,7 +1263,6 @@ def _next_page_url(soup: BeautifulSoup, current_url: str):
 # Structured feeds / WordPress REST API
 # =====================================================
 def _strip_html(value) -> str:
-    """Ubah field HTML dari REST API/RSS menjadi teks yang bersih."""
     if not value:
         return ""
     if isinstance(value, dict):
@@ -1157,18 +1270,17 @@ def _strip_html(value) -> str:
     return BeautifulSoup(str(value), "lxml").get_text(" ", strip=True)
 
 
-def _parse_structured_payload(resp, base_url: str) -> list[dict]:
-    """
-    Parse WordPress REST API JSON atau RSS/Atom.
-    Tidak bergantung pada selector HTML tema yang bisa berubah.
-    """
+def _parse_structured_payload(resp, base_url: str) -> list:
     if resp is None or not getattr(resp, "text", ""):
         return []
 
     raw = resp.text.strip()
+    if raw.startswith("\ufeff"):
+        raw = raw.lstrip("\ufeff")
+
     content_type = (getattr(resp, "headers", {}) or {}).get("Content-Type", "").lower()
 
-    # WordPress REST API: daftar object JSON dengan title/link/content/excerpt.
+    # WordPress REST API
     if "json" in content_type or raw.startswith("[") or raw.startswith("{"):
         try:
             payload = json.loads(raw)
@@ -1176,7 +1288,6 @@ def _parse_structured_payload(resp, base_url: str) -> list[dict]:
             payload = None
 
         if isinstance(payload, dict):
-            # Beberapa API membungkus hasil di dalam key data/items/posts.
             for key in ("posts", "items", "data", "results"):
                 if isinstance(payload.get(key), list):
                     payload = payload[key]
@@ -1244,20 +1355,19 @@ def _parse_structured_payload(resp, base_url: str) -> list[dict]:
                 })
             return out
 
-    # RSS / Atom XML
+        # RSS / Atom XML
     try:
         soup = BeautifulSoup(raw, "xml")
     except Exception:
         return []
     entries = soup.find_all(["item", "entry"])
-    out = []
-    seen = set()
+    out, seen = [], set()
     for entry in entries:
         title = _txt(entry.find("title"))
         link_node = entry.find("link")
         link = ""
         if link_node:
-            link = link_node.get("href") or link_node.get_text(strip=True) or link_node.get("href", "")
+            link = link_node.get("href") or link_node.get_text(strip=True) or ""
         if not link:
             guid = entry.find("guid")
             link = _txt(guid)
@@ -1266,65 +1376,126 @@ def _parse_structured_payload(resp, base_url: str) -> list[dict]:
             continue
         seen.add(link)
 
-        summary_node = entry.find(["description", "summary", "content:encoded", "content"])
-        summary = _txt(summary_node)[:500] if summary_node else ""
-        content_node = entry.find("content:encoded") or entry.find("content")
-        content = _txt(content_node) if content_node else summary
+        # --- Ambil content:encoded sebagai HTML mentah ---
+        raw_content_html = ""
+        content_enc = entry.find("content:encoded")
+        if content_enc is not None and content_enc.string:
+            raw_content_html = content_enc.string  # JANGAN _txt() dulu
+        elif content_enc is not None:
+            raw_content_html = content_enc.get_text()
+
+        # --- Strip HTML dari content:encoded ---
+        content = ""
+        images = []
+        if raw_content_html:
+            # Parse HTML untuk extract text + images
+            try:
+                content_soup = BeautifulSoup(raw_content_html, "lxml")
+                # Extract images dulu
+                for img_tag in content_soup.select("img[src]"):
+                    src = img_tag.get("src", "").strip()
+                    if src:
+                        normalized = _normalize_url(src, link)
+                        if _is_usable_article_image(normalized):
+                            if normalized not in images:
+                                images.append(normalized)
+                # Strip jadi text
+                content = content_soup.get_text(" ", strip=True)
+            except Exception:
+                # Fallback: regex strip
+                content = re.sub(r"<[^>]+>", " ", raw_content_html)
+                content = re.sub(r"\s+", " ", content).strip()
+
+        # --- Fallback: description/summary ---
+        if not content:
+            summary_node = entry.find(["description", "summary"])
+            if summary_node is not None:
+                raw_summary = summary_node.string or summary_node.get_text() or ""
+                if raw_summary:
+                    try:
+                        summary_soup = BeautifulSoup(raw_summary, "lxml")
+                        for img_tag in summary_soup.select("img[src]"):
+                            src = img_tag.get("src", "").strip()
+                            if src:
+                                normalized = _normalize_url(src, link)
+                                if _is_usable_article_image(normalized):
+                                    if normalized not in images:
+                                        images.append(normalized)
+                        content = summary_soup.get_text(" ", strip=True)
+                    except Exception:
+                        content = re.sub(r"<[^>]+>", " ", raw_summary)
+                        content = re.sub(r"\s+", " ", content).strip()
+
+        # Summary terpisah: 500 char pertama dari content
+        summary = content[:500] if content else ""
+
+        # --- Date ---
         date_node = entry.find(["pubDate", "published", "updated", "dc:date"])
         date = _parse_date(_txt(date_node)) if date_node else None
+
+        # --- Image dari enclosure / media ---
         image = None
         enclosure = entry.find("enclosure")
-        media = entry.find(["media:content", "media:thumbnail"])
-        if enclosure and enclosure.get("url"):
+        media_content = entry.find("media:content")
+        media_thumbnail = entry.find("media:thumbnail")
+        if enclosure is not None and enclosure.get("url"):
             image = enclosure.get("url")
-        elif media:
-            image = media.get("url")
-        image = _normalize_url(image, link) if image else None
+        elif media_content is not None and media_content.get("url"):
+            image = media_content.get("url")
+        elif media_thumbnail is not None and media_thumbnail.get("url"):
+            image = media_thumbnail.get("url")
+
+        # Normalize + validate
+        if image:
+            image = _normalize_url(image, link)
+            if not _is_usable_article_image(image):
+                image = None
+
+        # Fallback: pakai gambar pertama dari content
+        if not image and images:
+            image = images[0]
+
+        # Pastikan images list include featured image
+        if image and image not in images:
+            images.insert(0, image)
+
         out.append({
             "title": title, "link": link, "date": date,
             "summary": summary, "content": content, "image": image,
-            "images": [image] if _is_usable_article_image(image) else [],
+            "images": images[:10],
             "author": None, "detail_date": date, "category": [],
         })
     return out
 
-
-def _fetch_structured_source(source: dict) -> list[dict]:
-    """
-    Coba endpoint API/feed jika dikonfigurasi. Kegagalan endpoint ini
-    tidak menghentikan fallback HTML biasa.
-    """
-    collected = []
-    seen = set()
+def _fetch_structured_source(source: dict) -> list:
+    collected, seen = [], set()
     api_urls = source.get("api_urls", [])
     feed_urls = source.get("feed_urls", [])
 
     for base_api in api_urls:
-        max_pages = int(source.get("api_max_pages", source.get("max_pages", 3)))
+        max_pages = int(source.get("api_max_pages", source.get("max_pages", 10)))
         for page_num in range(1, max_pages + 1):
-            # WordPress REST memakai page/per_page; jika URL belum punya page,
-            # tambahkan parameter secara aman.
-            from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
             parts = urlsplit(base_api)
             query = dict(parse_qsl(parts.query, keep_blank_values=True))
             query["page"] = str(page_num)
             query.setdefault("per_page", "100")
-            api_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+            api_url = urlunsplit(
+                (parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment)
+            )
             resp = safe_get(api_url)
             if resp is None:
-                # Kaitkan diagnosis URL aktual (yang mungkin sudah diberi page/per_page)
-                # dengan endpoint API asal untuk menghitung host yang benar-benar tertahan.
                 base_errors = _FETCH_DIAGNOSTICS.setdefault(base_api, [])
                 for message in _FETCH_DIAGNOSTICS.get(api_url, []):
                     if message not in base_errors:
                         base_errors.append(message)
                 if page_num == 1:
-                    log.warning("[%s] API tidak dapat diakses; lanjut ke feed/HTML.",
-                                source.get("name", "sumber"))
+                    log.warning(
+                        "[%s] API tidak dapat diakses; lanjut ke feed/HTML.",
+                        source.get("name", "sumber"),
+                    )
                 break
             articles = _parse_structured_payload(resp, api_url)
             if not articles:
-                # Page kosong / API tidak mendukung endpoint ini.
                 break
             added = 0
             for art in articles:
@@ -1332,15 +1503,20 @@ def _fetch_structured_source(source: dict) -> list[dict]:
                     seen.add(art["link"])
                     collected.append(art)
                     added += 1
-            log.info("[%s] API page %s: %s artikel baru (total %s)",
-                     source.get("name", "sumber"), page_num, added, len(collected))
+            log.info(
+                "[%s] API page %s: %s artikel baru (total %s)",
+                source.get("name", "sumber"), page_num, added, len(collected),
+            )
             if added == 0 or len(articles) < int(query.get("per_page", "100")):
                 break
 
     for feed_url in feed_urls:
         resp = safe_get(feed_url)
         if resp is None:
-            log.warning("[%s] feed gagal diakses: %s", source.get("name", "sumber"), feed_url)
+            log.warning(
+                "[%s] feed gagal diakses: %s",
+                source.get("name", "sumber"), feed_url,
+            )
             continue
         articles = _parse_structured_payload(resp, feed_url)
         added = 0
@@ -1349,14 +1525,15 @@ def _fetch_structured_source(source: dict) -> list[dict]:
                 seen.add(art["link"])
                 collected.append(art)
                 added += 1
-        log.info("[%s] feed: %s artikel baru (total %s)",
-                 source.get("name", "sumber"), added, len(collected))
+        log.info(
+            "[%s] feed: %s artikel baru (total %s)",
+            source.get("name", "sumber"), added, len(collected),
+        )
 
     return collected
 
 
 def _listing_diagnostic(html: str, selectors: dict) -> str:
-    """Compact clues for selector mismatch vs. HTML that is not an article listing."""
     try:
         soup = BeautifulSoup(html or "", "lxml")
         title = _txt(soup.title) or "(tanpa title)"
@@ -1373,16 +1550,19 @@ def _listing_diagnostic(html: str, selectors: dict) -> str:
         article_count = len(soup.select("article"))
         link_count = len(soup.select("a[href]"))
         challenge = _is_challenge_page(html)
-        return (f"title={title[:100]!r}, bytes={len(html or '')}, "
-                f"items={item_count}, titles={heading_count}, articles={article_count}, "
-                f"links={link_count}, challenge={challenge}")
+        return (
+            f"title={title[:100]!r}, bytes={len(html or '')}, "
+            f"items={item_count}, titles={heading_count}, "
+            f"articles={article_count}, links={link_count}, "
+            f"challenge={challenge}"
+        )
     except Exception as exc:
         return f"diagnostik HTML gagal: {type(exc).__name__}: {exc}"
 
 
-# Snapshot HTML lokal untuk sumber yang mengembalikan halaman perantara pada HTTP.
-# Ini adalah DATA SNAPSHOT, bukan data live. Ganti file ini jika pengguna menyimpan
-# salinan HTML terbaru melalui metode yang sah (misalnya Safari/View Source).
+# =====================================================
+# Snapshot lokal (fallback)
+# =====================================================
 LOCAL_SNAPSHOT_FILES = {
     "Bappeda Kuningan": "bappeda.html",
     "Pemkab Kuningan — Kategori Daerah": "pemkab_daerah.html",
@@ -1395,8 +1575,7 @@ LOCAL_SNAPSHOT_FILES = {
 }
 
 
-def _load_local_snapshot(source: dict, network_error: str | None = None) -> dict | None:
-    """Parse local HTML snapshot as an explicitly marked partial/offline source."""
+def _load_local_snapshot(source: dict, network_error=None):
     filename = LOCAL_SNAPSHOT_FILES.get(source.get("name", ""))
     if not filename:
         return None
@@ -1406,19 +1585,27 @@ def _load_local_snapshot(source: dict, network_error: str | None = None) -> dict
     try:
         html = snapshot_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
-        log.warning("Snapshot lokal tidak bisa dibaca | file=%s | error=%s", snapshot_path, exc)
+        log.warning(
+            "Snapshot lokal tidak bisa dibaca | file=%s | error=%s",
+            snapshot_path, exc,
+        )
         return None
 
     if _is_challenge_page(html):
-        log.error("Snapshot lokal juga merupakan halaman challenge; tidak digunakan | file=%s", snapshot_path)
+        log.error(
+            "Snapshot lokal adalah challenge; tidak digunakan | file=%s",
+            snapshot_path,
+        )
         return None
 
     base_url = source.get("url", "")
     articles = parse_list_page(html, base_url, source.get("selectors", {}))
     if not articles:
-        log.warning("Snapshot lokal tidak menghasilkan artikel | sumber=%s | file=%s | %s",
-                    source.get("name"), snapshot_path.name,
-                    _listing_diagnostic(html, source.get("selectors", {})))
+        log.warning(
+            "Snapshot lokal tidak menghasilkan artikel | sumber=%s | file=%s | %s",
+            source.get("name"), snapshot_path.name,
+            _listing_diagnostic(html, source.get("selectors", {})),
+        )
         return None
 
     for article in articles:
@@ -1430,12 +1617,15 @@ def _load_local_snapshot(source: dict, network_error: str | None = None) -> dict
         article["snapshot_file"] = f"manual_html/{snapshot_path.name}"
 
     message = (
-        f"Menggunakan snapshot HTML lokal {snapshot_path.name}; data bukan live dan "
-        "tanggal pembaruan snapshot perlu diverifikasi."
+        f"Menggunakan snapshot HTML lokal {snapshot_path.name}; "
+        "data bukan live dan tanggal perlu diverifikasi."
     )
     if network_error:
         message = f"Akses live gagal ({network_error[:180]}). {message}"
-    log.warning("[%s] %s Artikel snapshot=%s", source.get("name", "sumber"), message, len(articles))
+    log.warning(
+        "[%s] %s Artikel snapshot=%s",
+        source.get("name", "sumber"), message, len(articles),
+    )
     return {
         "source": source.get("name", "sumber"),
         "url": source.get("url"),
@@ -1447,23 +1637,55 @@ def _load_local_snapshot(source: dict, network_error: str | None = None) -> dict
         "error": message,
         "fetch_mode": "local_snapshot",
         "snapshot_file": f"manual_html/{snapshot_path.name}",
+        "db_saved": 0,
     }
+
+
+# =====================================================
+# SUPABASE PERSIST
+# =====================================================
+def persist_batch_to_supabase(articles: list, source_cfg: dict) -> dict:
+    if not _SUPABASE_ENABLED:
+        return {
+            "enabled": False, "total": len(articles),
+            "saved": 0, "skipped": len(articles), "errors": 0,
+        }
+
+    try:
+        stats = _sb_save_batch(articles, source_cfg)
+        return {
+            "enabled": True,
+            "total": stats["total"],
+            "saved": stats["saved"],
+            "skipped": stats["skipped"],
+            "errors": stats["errors"],
+            "saved_ids": stats.get("saved_ids", []),
+            "reasons": stats.get("reasons", {}),
+        }
+    except Exception as exc:
+        log.error("[SB-BATCH-ERR] %s: %s", source_cfg.get("name", "?"), exc)
+        return {
+            "enabled": True, "total": len(articles),
+            "saved": 0, "skipped": 0, "errors": len(articles),
+        }
 
 
 # =====================================================
 # Fetch satu sumber
 # =====================================================
-def fetch_source(source: dict, fetch_detail_enabled: bool = True) -> dict:
+def fetch_source(
+    source: dict,
+    fetch_detail_enabled: bool = True,
+    persist: bool = False,
+) -> dict:
     urls = list(dict.fromkeys([source["url"]] + source.get("fallback_urls", [])))
-    max_pages = source.get("max_pages", 1)
+    max_pages = source.get("max_pages", 10)
     last_err = None
 
-    # Endpoint terstruktur (REST API/RSS) lebih stabil daripada selector tema.
+    # === PRIORITAS 1: STRUCTURED (API/RSS) ===
     structured_articles = _fetch_structured_source(source)
     if structured_articles:
         if fetch_detail_enabled:
-            # Konten REST/RSS biasanya sudah menyertakan isi. Ambil detail HTML
-            # hanya bila isinya belum tersedia, agar tidak mengulang fetch yang sia-sia.
             for art in structured_articles:
                 if not art.get("content") and source.get("detail"):
                     try:
@@ -1474,8 +1696,10 @@ def fetch_source(source: dict, fetch_detail_enabled: bool = True) -> dict:
                         art["category"] = detail.get("category", [])
                         art["detail_date"] = detail.get("date")
                     except Exception as exc:
-                        log.warning("[%s] detail API fallback gagal | url=%s | error=%s",
-                                    source.get("name", "sumber"), art.get("link"), exc)
+                        log.warning(
+                            "[%s] detail API fallback gagal | url=%s | error=%s",
+                            source.get("name", "sumber"), art.get("link"), exc,
+                        )
         for art in structured_articles:
             if (art.get("content") or "").strip():
                 art.setdefault("content_quality", "lengkap")
@@ -1487,10 +1711,10 @@ def fetch_source(source: dict, fetch_detail_enabled: bool = True) -> dict:
             else:
                 art["content_quality"] = "kosong"
                 art["content_source"] = "tidak_tersedia"
-        log.info("[%s] memakai data terstruktur: %s artikel",
-                 source.get("name", "sumber"), len(structured_articles))
-        # Samakan kontrak hasil API/RSS dengan hasil parser HTML agar dashboard
-        # tidak menandai sumber berhasil sebagai error atau menghitung 0 artikel.
+        log.info(
+            "[%s] memakai data terstruktur: %s artikel",
+            source.get("name", "sumber"), len(structured_articles),
+        )
         return {
             "source": source.get("name", "sumber"),
             "url": source.get("url"),
@@ -1501,36 +1725,49 @@ def fetch_source(source: dict, fetch_detail_enabled: bool = True) -> dict:
             "articles": structured_articles,
             "error": None,
             "fetch_mode": "structured",
+            "db_saved": 0,
         }
 
+    # === PRIORITAS 2: HTML LOOP ===
     blocked_hosts = set()
-    # Bila semua API/feed publik untuk host yang sama sudah diblokir oleh halaman
-    # perantara/403/TLS, jangan ulangi request listing ke host itu berkali-kali.
-    structured_urls = list(source.get("api_urls", []) or []) + list(source.get("feed_urls", []) or [])
-    by_host: dict[str, list[str]] = {}
+    structured_urls = (
+        list(source.get("api_urls", []) or [])
+        + list(source.get("feed_urls", []) or [])
+    )
+    by_host = {}
     for endpoint in structured_urls:
         endpoint_host = (urlparse(endpoint).hostname or "").lower()
         if endpoint_host:
             by_host.setdefault(endpoint_host, []).append(endpoint)
     restrictive = (
-        "halaman challenge/waf", "halaman perantara", "certificate_verify_failed",
-        "certificateverifyerror", "tls certificate verification failed", "http 403",
-        "http 401", "http 451", "access denied",
+        "challenge/waf", "halaman perantara", "certificate_verify_failed",
+        "certificateverifyerror", "tls certificate verification failed",
+        "http 403", "http 401", "http 451", "access denied",
     )
     for endpoint_host, endpoint_urls in by_host.items():
-        endpoint_errors = [_FETCH_DIAGNOSTICS.get(endpoint, []) for endpoint in endpoint_urls]
-        if endpoint_errors and all(errs and any(tok in " ".join(errs).lower() for tok in restrictive) for errs in endpoint_errors):
+        endpoint_errors = [
+            _FETCH_DIAGNOSTICS.get(endpoint, []) for endpoint in endpoint_urls
+        ]
+        if endpoint_errors and all(
+            errs and any(tok in " ".join(errs).lower() for tok in restrictive)
+            for errs in endpoint_errors
+        ):
             blocked_hosts.add(endpoint_host)
-            log.warning("[%s] endpoint API/feed pada %s semuanya tertahan; skip request HTML live berulang dan gunakan snapshot lokal bila tersedia.",
-                        source.get("name", "sumber"), endpoint_host)
+            log.warning(
+                "[%s] endpoint API/feed pada %s semuanya tertahan; "
+                "skip HTML live, gunakan snapshot bila tersedia.",
+                source.get("name", "sumber"), endpoint_host,
+            )
 
     for start_url in urls:
         host = (urlparse(start_url).hostname or "").lower()
         if host in blocked_hosts:
-            log.warning("[%s] melewati fallback %s karena host %s sudah terdeteksi menolak/menantang request",
-                        source.get("name", "sumber"), start_url, host)
+            log.warning(
+                "[%s] melewati fallback %s karena host %s diblokir",
+                source.get("name", "sumber"), start_url, host,
+            )
             continue
-        log.info(f"[{source['name']}] GET {start_url}")
+        log.info("[%s] GET %s", source["name"], start_url)
         resp = safe_get(start_url)
         if resp is None:
             details = _FETCH_DIAGNOSTICS.get(start_url, [])
@@ -1538,7 +1775,8 @@ def fetch_source(source: dict, fetch_detail_enabled: bool = True) -> dict:
             last_err = f"Gagal fetch {start_url}: {last_reason}"
             diagnostics = " ".join(details).lower()
             if any(token in diagnostics for token in (
-                "challenge/waf", "halaman perantara", "certificate_verify_failed", "certificateverifyerror",
+                "challenge/waf", "halaman perantara",
+                "certificate_verify_failed", "certificateverifyerror",
                 "http 403", "http 451", "request blocked",
             )):
                 blocked_hosts.add(host)
@@ -1552,22 +1790,24 @@ def fetch_source(source: dict, fetch_detail_enabled: bool = True) -> dict:
 
         while current_url and page <= max_pages:
             if page > 1:
-                log.info(f"[{source['name']}] GET page {page}: {current_url}")
+                log.info("[%s] GET page %s: %s", source["name"], page, current_url)
                 r = safe_get(current_url)
                 if r is None:
                     log.warning(
-                        "[%s] pagination dihentikan pada page %s karena gagal fetch: %s. "
+                        "[%s] pagination dihentikan pada page %s. "
                         "Artikel dari halaman sebelumnya tetap diproses.",
-                        source.get("name", "sumber"), page, current_url,
+                        source.get("name", "sumber"), page,
                     )
                     break
                 html = r.text
 
             try:
                 soup = BeautifulSoup(html, "lxml")
-                page_articles = parse_list_page(html, current_url, source["selectors"])
+                page_articles = parse_list_page(
+                    html, current_url, source["selectors"],
+                )
             except Exception as e:
-                log.error(f"  parse_list_page error: {e}")
+                log.error("  parse_list_page error: %s", e)
                 page_articles = []
 
             new_count = 0
@@ -1578,8 +1818,8 @@ def fetch_source(source: dict, fetch_detail_enabled: bool = True) -> dict:
                     new_count += 1
 
             log.info(
-                f"  page {page}: {new_count} artikel baru "
-                f"(total {len(all_articles)})"
+                "  page %s: %s artikel baru (total %s)",
+                page, new_count, len(all_articles),
             )
             if new_count == 0:
                 break
@@ -1591,23 +1831,33 @@ def fetch_source(source: dict, fetch_detail_enabled: bool = True) -> dict:
         if not all_articles:
             last_err = (
                 f"Tidak ada artikel berhasil diparse dari {start_url}; "
-                "selector mungkin tidak cocok, halaman kosong, atau struktur situs berubah"
+                "selector tidak cocok / halaman kosong / struktur berubah"
             )
-            log.warning("[%s] %s. Mencoba URL cadangan jika tersedia.", source.get("name", "sumber"), last_err)
-            log.warning("[%s] diagnostik listing: %s", source.get("name", "sumber"),
-                        _listing_diagnostic(html, source.get("selectors", {})))
+            log.warning(
+                "[%s] %s. Coba URL cadangan jika ada.",
+                source.get("name", "sumber"), last_err,
+            )
+            log.warning(
+                "[%s] diagnostik listing: %s",
+                source.get("name", "sumber"),
+                _listing_diagnostic(html, source.get("selectors", {})),
+            )
             continue
 
+        # === FETCH DETAIL ===
         if fetch_detail_enabled and source.get("detail"):
             content_ok = 0
             content_summary_fallback = 0
             content_fail = 0
             for i, art in enumerate(all_articles, 1):
-                log.info(f"  ↳ detail {i}/{len(all_articles)}: {art['link'][:70]}...")
+                log.info(
+                    "  ↳ detail %s/%s: %s...",
+                    i, len(all_articles), art["link"][:70],
+                )
                 try:
                     detail = fetch_detail(art["link"], source["detail"])
                 except Exception as e:
-                    log.warning(f"    ⚠️ detail error: {e}")
+                    log.warning("    ⚠️ detail error: %s", e)
                     detail = {
                         "content": "", "author": None, "date": None,
                         "category": [], "images": [], "error": str(e),
@@ -1622,12 +1872,14 @@ def fetch_source(source: dict, fetch_detail_enabled: bool = True) -> dict:
                     art["content"] = full_content
                     art["content_quality"] = "lengkap"
                     art["content_source"] = "halaman_detail"
+                    content_ok += 1
                 else:
                     if detail.get("error"):
-                        log.warning("[%s] detail tanpa isi yang dapat diekstrak | url=%s | %s",
-                                    source.get("name", "sumber"), art.get("link"), detail.get("error"))
-                    # Keep a clearly-marked summary fallback for sentiment/relevance analysis.
-                    # Never represent this fallback as full article text.
+                        log.warning(
+                            "[%s] detail tanpa isi | url=%s | %s",
+                            source.get("name", "sumber"),
+                            art.get("link"), detail.get("error"),
+                        )
                     summary_fallback = (art.get("summary") or "").strip()
                     if summary_fallback:
                         art["content"] = summary_fallback
@@ -1639,25 +1891,21 @@ def fetch_source(source: dict, fetch_detail_enabled: bool = True) -> dict:
                         art["content_quality"] = "kosong"
                         art["content_source"] = "tidak_tersedia"
                         content_fail += 1
-                    if detail.get("error"):
-                        log.warning("[%s] isi detail tidak lengkap | url=%s | penyebab=%s",
-                                    source.get("name", "sumber"), art.get("link"), detail.get("error"))
 
                 if not art.get("date") and detail["date"]:
                     art["date"] = detail["date"]
-                # Ganti gambar placeholder/avatar dengan gambar valid dari halaman detail.
                 if not _is_usable_article_image(art.get("image")):
                     art["image"] = next(
-                        (img for img in art.get("images", []) if _is_usable_article_image(img)),
+                        (
+                            img for img in art.get("images", [])
+                            if _is_usable_article_image(img)
+                        ),
                         None,
                     )
-
-                if full_content:
-                    content_ok += 1
                 time.sleep(0.3)
 
             log.info(
-                "  📊 Konten: %s lengkap, %s memakai ringkasan fallback, %s kosong",
+                "  📊 Konten: %s lengkap, %s fallback summary, %s kosong",
                 content_ok, content_summary_fallback, content_fail,
             )
 
@@ -1670,10 +1918,11 @@ def fetch_source(source: dict, fetch_detail_enabled: bool = True) -> dict:
             "count": len(all_articles),
             "articles": all_articles,
             "error": None,
+            "fetch_mode": "html",
+            "db_saved": 0,
         }
 
-    # Jika semua endpoint live gagal, gunakan snapshot yang tersedia secara lokal.
-    # Hasil diberi status partial agar tidak disalahartikan sebagai data live.
+    # === FALLBACK SNAPSHOT ===
     local_result = _load_local_snapshot(source, last_err)
     if local_result is not None:
         return local_result
@@ -1688,4 +1937,71 @@ def fetch_source(source: dict, fetch_detail_enabled: bool = True) -> dict:
         "articles": [],
         "error": last_err,
         "fetch_mode": "http_only",
+        "db_saved": 0,
     }
+
+
+# =====================================================
+# DEBUG helper
+# =====================================================
+def debug_fetch(url: str):
+    """Debug fetch — print detail lengkap termasuk encoding & decompression."""
+    print(f"\n{'='*80}")
+    print(f"🔍 DEBUG FETCH: {url}")
+    print(f"{'='*80}")
+
+    parsed = urlparse(url)
+    print(f"Host: {parsed.hostname}")
+
+    try:
+        ip = socket.gethostbyname(parsed.hostname or "")
+        print(f"DNS: ✅ {ip}")
+    except socket.gaierror as e:
+        print(f"DNS: ❌ {e}")
+        return
+
+    print("\n--- Direct requests.get ---")
+    try:
+        r = requests.get(url, timeout=20, headers=HEADERS_EXTENDED or HEADERS)
+        print(f"Status: {r.status_code}")
+        print(f"Content-Type: {r.headers.get('content-type')}")
+        print(f"Content-Encoding: {r.headers.get('content-encoding', 'NONE')}")
+        print(f"Encoding (charset): {r.encoding}")
+        print(f"Raw bytes: {len(r.content)}")
+        print(f"Text length: {len(r.text)}")
+
+        sample = r.text[:300]
+        printable = sum(
+            1 for c in sample if c.isprintable() or c in "\n\r\t"
+        ) / max(len(sample), 1)
+        print(f"Printable ratio (first 300): {printable:.2%}")
+
+        if printable < 0.85:
+            print("⚠️  BINARY GARBAGE terdeteksi!")
+            print(f"   Content-Encoding: {r.headers.get('content-encoding')}")
+            print("   → Fix: pip install brotli")
+            print(f"   First bytes (repr): {r.content[:50]!r}")
+        else:
+            print(f"First 200 chars: {r.text[:200]!r}")
+
+        print(f"Is challenge? {_is_challenge_page(r.text)}")
+    except Exception as e:
+        print(f"❌ Error: {e}")
+        import traceback
+        traceback.print_exc()
+
+    print("\n--- Via safe_get ---")
+    resp = safe_get(url)
+    if resp is None:
+        print("❌ safe_get returned None")
+        print(f"Diagnostics: {_FETCH_DIAGNOSTICS.get(url, [])}")
+    else:
+        print(f"✅ safe_get OK: {len(resp.text)} chars")
+        print(f"Is challenge? {_is_challenge_page(resp.text)}")
+        soup = BeautifulSoup(resp.text, "lxml")
+        print(f"Title: {_txt(soup.title)[:100]}")
+        print(f"Total links: {len(soup.select('a[href]'))}")
+        print(f"Total articles: {len(soup.select('article'))}")
+        print(f"Total h1-h4: {len(soup.select('h1, h2, h3, h4'))}")
+        print(f"First 200 chars: {resp.text[:200]!r}")
+    print()

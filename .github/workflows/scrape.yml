@@ -1,0 +1,85 @@
+name: Scrape Berita DPRD Kuningan
+
+on:
+  schedule:
+    # Setiap 6 jam: 00:00, 06:00, 12:00, 18:00 UTC
+    # = 07:00, 13:00, 19:00, 01:00 WIB
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      fetch_detail:
+        description: 'Fetch halaman detail (true/false)'
+        required: false
+        default: 'true'
+      max_pages:
+        description: 'Override max_pages per sumber'
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - 'scraper.py'
+      - 'filter_dprd.py'
+      - 'config.py'
+      - 'run_pipeline.py'
+
+concurrency:
+  group: scrape-kuningan
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Validate environment
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python scripts/healthcheck.py
+
+      - name: Run scraping pipeline
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          FETCH_DETAIL_ENABLED: ${{ github.event.inputs.fetch_detail || 'true' }}
+          MAX_PAGES_OVERRIDE: ${{ github.event.inputs.max_pages || '' }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          TZ: Asia/Jakarta
+        run: |
+          python run_pipeline.py \
+            --fetch-detail "$FETCH_DETAIL_ENABLED" \
+            ${MAX_PAGES_OVERRIDE:+--max-pages "$MAX_PAGES_OVERRIDE"}
+
+      - name: Upload logs as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scrape-logs-${{ github.run_number }}
+          path: logs/
+          retention-days: 14
+
+      - name: Notify failure
+        if: failure()
+        run: |
+          echo "❌ Scraping gagal pada run #${{ github.run_number }}"
+          echo "Cek: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

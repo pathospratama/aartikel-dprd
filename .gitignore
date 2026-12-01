@@ -1,0 +1,51 @@
+# Secrets — JANGAN COMMIT
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Logs
+logs/*.log
+logs/*.json
+!logs/.gitkeep
+
+# Supabase
+.supabase/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Node
+node_modules/
+
+# Supabase CLI temp
+supabase/.temp/
+
+# Scraping outputs
+hasil_*.json
+hasil_*.html
+statistik_*.json
+diagnostik_*.json
+universal_project_analysis.txt
+
+# Supabase CLI temp (metadata, bukan secret, tapi tidak perlu di repo)
+supabase/.temp/
+
+# Scraping outputs (artefak, tidak wajib di repo)
+hasil_*.json
+hasil_*.html
+statistik_*.json
+diagnostik_*.json
+universal_project_analysis.txt

@@ -814,7 +814,7 @@ def generate_config_from_report(report_path: str = "selector_report.json"):
         print(f'    "name": "{name}",')
         print(f'    "url": "{item["url"]}",')
         print(f'    "is_official": False,')
-        print(f'    "max_pages": 3,')
+        print(f'    "max_pages": 10,')
         print(f'    "selectors": {{')
         for k, v in selectors.items():
             print(f'        "{k}": "{v}",')

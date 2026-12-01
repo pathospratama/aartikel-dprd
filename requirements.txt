@@ -1,8 +1,27 @@
+# ==== Core scraping ====
 requests==2.32.3
 beautifulsoup4==4.12.3
 lxml==5.2.2
-rich==13.7.1
-feedparser==6.0.11
 python-dateutil==2.9.0.post0
+feedparser==6.0.11
+
+# ==== Compression (WAJIB — fix binary garbage) ====
+# Pakai brotli (C ext) untuk Linux/macOS/CI.
+# Jika deploy di Windows, ganti dengan: brotlicffi==1.2.1.0
+brotli==1.2.1
+
+# ==== Supabase ====
+supabase==2.10.0
+python-dotenv==1.0.1
+
+# ==== UI / CLI ====
+rich==13.7.1
+
+# ==== Image ====
 Pillow==10.3.0
+
+# ==== Google search (member_search.py) ====
+googlesearch-python==1.3.0
+
+# ==== Testing ====
 pytest>=8.0,<9
