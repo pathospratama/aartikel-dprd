@@ -27,14 +27,19 @@ on:
   push:
     branches: [main]
     paths:
+      - 'main.py'
       - 'scraper.py'
       - 'filter_dprd.py'
       - 'config.py'
-      - 'run_pipeline.py'
       - 'supabase_client.py'
       - 'scoring.py'
       - 'categorizer.py'
       - 'dimension_mapper.py'
+      - 'sentiment.py'
+      - 'analytics.py'
+      - 'members_master.py'
+      - 'export_html.py'
+      - 'preview.py'
       - 'requirements.txt'
       - '.github/workflows/scrape.yml'
 
@@ -49,7 +54,7 @@ permissions:
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
@@ -73,7 +78,7 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: python scripts/healthcheck.py
 
-      - name: Run scraping pipeline
+      - name: Run scraping pipeline (main.py)
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
@@ -83,13 +88,13 @@ jobs:
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
           # Skip sumber pemerintah yang block IP luar Indonesia
           # (Bappeda, Pemkab, PPID akan timeout dari US IP)
-          # Sumber pemerintah tetap bisa di-scrape dari lokal (Indonesia)
+          # DPRD Kuningan TETAP diproses (accessible dari CI)
           SKIP_GOV_SOURCES: 'true'
+          # Aktifkan mode headless di main.py (no color, exit code)
+          CI: 'true'
           TZ: Asia/Jakarta
         run: |
-          python run_pipeline.py \
-            --fetch-detail "$FETCH_DETAIL_ENABLED" \
-            ${MAX_PAGES_OVERRIDE:+--max-pages "$MAX_PAGES_OVERRIDE"}
+          python main.py
 
       - name: Upload logs as artifact
         if: always()
@@ -97,6 +102,19 @@ jobs:
         with:
           name: scrape-logs-${{ github.run_number }}
           path: logs/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload hasil scraping as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scrape-hasil-${{ github.run_number }}
+          path: |
+            hasil_dprd_kuningan.json
+            hasil_dprd_kuningan_*.json
+            hasil_dprd_kuningan_*.html
+            statistik_dprd_kuningan_*.json
           retention-days: 14
           if-no-files-found: ignore
 
@@ -119,3 +137,8 @@ jobs:
           echo "| Branch | \`${{ github.ref_name }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Fetch detail | \`${{ github.event.inputs.fetch_detail || 'true' }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Skip gov sources | \`true\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Entry point | \`main.py\` |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Artifacts" >> $GITHUB_STEP_SUMMARY
+          echo "- Logs: \`scrape-logs-${{ github.run_number }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Hasil: \`scrape-hasil-${{ github.run_number }}\`" >> $GITHUB_STEP_SUMMARY
