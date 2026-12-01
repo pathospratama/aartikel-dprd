@@ -1,20 +1,21 @@
-"""Supabase wrapper — versi OPTIMIZED v2.3 (BATCH-AWARE).
+"""Supabase wrapper — versi OPTIMIZED v2.4 (sentiment-aware).
 
-Perbaikan v2.3 (di atas v2.2):
-- FIX: `save_articles_batch()` sekarang schema-aware — payload disesuaikan
-       dengan kolom `articles` v2.2 (`canonical_url`, `url_hash`,
+Perbaikan v2.4 (di atas v2.3):
+- ADD: `save_articles_batch()` sekarang mapping `sentiment` + `sentiment_score`
+       ke kolom `articles` (kalau kolom ada di tabel — schema-aware)
+- ADD: `save_article()` (single) juga mapping sentiment
+- KEEP: seluruh API v2.3 backward-compatible
+
+Perbaikan v2.3 (dipertahankan):
+- FIX: `save_articles_batch()` schema-aware — payload disesuaikan
+       dengan kolom `articles` (`canonical_url`, `url_hash`,
        `content_clean`, `excerpt`, `thumbnail_url`, `published_at`,
-       `source_id`) — bukan `link`/`summary`/`image`/`date`
-- FIX: upsert `media_sources` pakai `_get_or_create_source()` (domain-based),
-       bukan `on_conflict="name"` yang salah target
-- FIX: `_upsert_relations()` resolve `category_slug` → `category_id` via
-       master cache, konsisten dengan schema FK v2.2
-- FIX: `_hash_link()` → pakai SHA256 (identik dgn `_url_hash()` di v2.2)
-       dan jadi alias `_url_hash()` agar konsisten
-- ADD: `_detect_clusters()` — deteksi klaster headline mirip dalam 48 jam,
-       insert ke `news_clusters`, tidak butuh deduplicator.dependency
+       `source_id`)
+- FIX: upsert `media_sources` pakai `_get_or_create_source()` (domain-based)
+- FIX: `_upsert_relations()` resolve `category_slug` → `category_id`
+- FIX: `_hash_link()` → SHA256 (alias `_url_hash()`)
+- ADD: `_detect_clusters()` — deteksi klaster headline mirip dalam 48 jam
 - ADD: `_resolve_member_id()` — helper sebelum insert article_members
-- KEEP: seluruh API v2.2 backward-compatible
 """
 from __future__ import annotations
 
@@ -35,19 +36,17 @@ import httpx
 load_dotenv()
 
 # =====================================================
-# LOGGER (FIX v2.3 — sebelumnya hanya `og`, sekarang `log` + `og`)
+# LOGGER
 # =====================================================
 logger = logging.getLogger(__name__)
-log = logging.getLogger("supabase_client")   # ← dipakai di save_articles_batch
-og = log                                       # ← backward-compat
+log = logging.getLogger("supabase_client")
+og = log
 WIB = timezone(timedelta(hours=7))
 
-# Toggle clustering via env (default OFF untuk kecepatan)
 CLUSTERING_ENABLED = os.getenv("CLUSTERING_ENABLED", "false").lower() in (
     "1", "true", "yes"
 )
 
-# Retry config
 MAX_RETRIES = 3
 RETRY_BACKOFF = 1.5
 
@@ -56,12 +55,6 @@ RETRY_BACKOFF = 1.5
 # ENABLED CHECK
 # =====================================================
 def _check_enabled() -> bool:
-    """Cek apakah Supabase credentials tersedia di .env.
-
-    Support dua nama env:
-    - SUPABASE_SERVICE_KEY (v2.2 lama)
-    - SUPABASE_KEY         (dipakai GitHub Actions / run_pipeline.py)
-    """
     return bool(
         os.getenv("SUPABASE_URL")
         and (
@@ -81,7 +74,6 @@ _client: Client | None = None
 
 
 def get_client() -> Client:
-    """Get Supabase client (singleton)."""
     global _client
     if _client is None:
         url = os.getenv("SUPABASE_URL")
@@ -89,7 +81,7 @@ def get_client() -> Client:
         if not url or not key:
             raise RuntimeError(
                 "SUPABASE_URL & (SUPABASE_SERVICE_KEY atau SUPABASE_KEY) "
-                "harus di-set di .env. Ambil dari Supabase Dashboard → Settings → API."
+                "harus di-set di .env."
             )
         _client = create_client(url, key)
         logger.info("✅ Supabase client initialized")
@@ -100,7 +92,6 @@ def get_client() -> Client:
 # RETRY DECORATOR
 # =====================================================
 def with_retry(func):
-    """Retry otomatis untuk network error / timeout."""
     @wraps(func)
     def wrapper(*args, **kwargs):
         last_exc = None
@@ -129,7 +120,7 @@ def with_retry(func):
 
 
 # =====================================================
-# HELPERS — HASHING (FIX v2.3: seragam SHA256)
+# HELPERS — HASHING
 # =====================================================
 def _url_hash(url: str) -> str:
     """SHA256 penuh — dipakai `articles.url_hash` (UNIQUE)."""
@@ -137,10 +128,7 @@ def _url_hash(url: str) -> str:
 
 
 def _hash_link(link: str) -> str:
-    """Alias `_url_hash` — backward-compat untuk kode yang pakai `link_hash`.
-
-    Schema v2.2 memakai kolom `url_hash` (SHA256 full), bukan `link_hash`.
-    """
+    """Alias `_url_hash` — backward-compat."""
     return _url_hash(link)
 
 
@@ -149,17 +137,10 @@ def _extract_excerpt(content: str, n: int = 280) -> str:
 
 
 # =====================================================
-# SCHEMA INTROSPECTION (anti schema-drift)
+# SCHEMA INTROSPECTION
 # =====================================================
 @lru_cache(maxsize=64)
 def _table_columns(table: str) -> frozenset[str]:
-    """Introspect kolom tabel — cache per proses.
-
-    Strategi:
-    1. SELECT * LIMIT 1 → kalau ada data, ambil keys
-    2. Tabel kosong → panggil RPC `get_table_columns` (buat dulu di SQL)
-    3. Fallback terakhir → kosong (caller wajib handle)
-    """
     try:
         sb = get_client()
         r = sb.table(table).select("*").limit(1).execute()
@@ -177,13 +158,11 @@ def _table_columns(table: str) -> frozenset[str]:
 
 
 def _has_column(table: str, column: str) -> bool:
-    """True jika kolom ada di tabel (best-effort, cached)."""
     cols = _table_columns(table)
     return column in cols if cols else False
 
 
 def invalidate_schema_cache():
-    """Panggil setelah migrasi untuk refresh introspection."""
     _table_columns.cache_clear()
 
 
@@ -191,14 +170,12 @@ def invalidate_schema_cache():
 # MASTER DATA SEEDING
 # =====================================================
 def seed_master_data():
-    """Isi tabel master dari config entities & categorizer."""
     from entities import DAPILS, COMMISSIONS, FACTIONS
     from categorizer import CATEGORIES
 
     sb = get_client()
     logger.info("🌱 Seeding master data...")
 
-    # Categories
     for slug, cfg in CATEGORIES.items():
         try:
             sb.table("dprd_categories").upsert({
@@ -210,7 +187,6 @@ def seed_master_data():
         except Exception as exc:
             logger.warning(f"[SEED-CAT] {slug}: {exc}")
 
-    # Commissions
     for code, cfg in COMMISSIONS.items():
         try:
             sb.table("dprd_commissions").upsert({
@@ -222,7 +198,6 @@ def seed_master_data():
         except Exception as exc:
             logger.warning(f"[SEED-COM] {code}: {exc}")
 
-    # Factions
     for short, cfg in FACTIONS.items():
         try:
             sb.table("dprd_factions").upsert({
@@ -234,7 +209,6 @@ def seed_master_data():
         except Exception as exc:
             logger.warning(f"[SEED-FAC] {short}: {exc}")
 
-    # Dapils
     for num, info in DAPILS.items():
         try:
             sb.table("dprd_dapils").upsert({
@@ -257,7 +231,6 @@ _MASTER_CACHE: dict = {}
 
 
 def _load_master_cache(force: bool = False) -> dict:
-    """Load master IDs dari DB → dict lookup. Cache di memori."""
     global _MASTER_CACHE
     if _MASTER_CACHE and not force:
         return _MASTER_CACHE
@@ -310,7 +283,6 @@ _SOURCE_CACHE: dict[str, int] = {}
 def _get_or_create_source(
     source_name: str, source_domain: str, tier: int
 ) -> int:
-    """Get source_id dengan cache. Key = domain (unique di schema v2.2)."""
     if source_domain in _SOURCE_CACHE:
         return _SOURCE_CACHE[source_domain]
 
@@ -363,7 +335,6 @@ def _get_or_create_source(
 # STORY CLUSTERING (opsional)
 # =====================================================
 def _find_similar_article(title: str, content: str) -> dict | None:
-    """Cari artikel mirip dalam 48 jam terakhir (simple heuristic)."""
     if not CLUSTERING_ENABLED:
         return None
 
@@ -406,7 +377,6 @@ def _find_similar_article(title: str, content: str) -> dict | None:
 
 
 def _create_or_update_cluster(article: dict, similar: dict) -> str | None:
-    """Buat atau update klaster berita kembar."""
     sb = get_client()
     cluster_id = similar["existing_cluster_id"]
     new_pub = article.get("published_at") or datetime.now(WIB).isoformat()
@@ -456,7 +426,7 @@ def _create_or_update_cluster(article: dict, similar: dict) -> str | None:
 
 
 # =====================================================
-# SAVE ARTICLE — CORE FUNCTION (single)
+# SAVE ARTICLE — CORE (single)
 # =====================================================
 def save_article(
     article: dict,
@@ -464,14 +434,12 @@ def save_article(
     relevance: dict,
     mappings: dict,
 ) -> dict:
-    """Simpan 1 artikel + relasi junction (schema-aware)."""
     if relevance.get("hard_drop"):
         logger.info(f"[DROP] {article.get('title', '')[:60]}")
         return {"saved": False, "reason": "hard_drop", "article_id": None}
 
     sb = get_client()
 
-    # 1. Cek duplikat URL (canonical_url / url_hash)
     canonical_url = article.get("canonical_url") or article.get("link") or ""
     url_hash = article.get("url_hash") or _url_hash(canonical_url)
     try:
@@ -492,7 +460,6 @@ def save_article(
     except Exception as exc:
         logger.warning(f"[DUP-CHECK] {exc}")
 
-    # 2. Story clustering
     cluster_id = None
     is_primary = True
 
@@ -504,7 +471,6 @@ def save_article(
             cluster_id = _create_or_update_cluster(article, similar)
             is_primary = False
 
-    # 3. Get source_id
     source_domain = (
         article.get("source_domain")
         or (
@@ -520,7 +486,6 @@ def save_article(
         logger.error(f"[SOURCE-ERR] {article['source_name']}: {exc}")
         return {"saved": False, "reason": "source_error", "article_id": None}
 
-    # 4. Insert artikel
     published = article.get("published_at") or datetime.now(WIB).isoformat()
     insert_data = {
         "source_id": source_id,
@@ -538,6 +503,18 @@ def save_article(
         "curation_status": relevance["status"],
         "matched_keywords": relevance.get("matched_keywords", []),
     }
+
+    # === v2.4: mapping sentiment (schema-aware) ===
+    if _has_column("articles", "sentiment"):
+        insert_data["sentiment"] = article.get("sentiment")
+    if _has_column("articles", "sentiment_score"):
+        try:
+            score = article.get("sentiment_score")
+            insert_data["sentiment_score"] = (
+                float(score) if score is not None else None
+            )
+        except (ValueError, TypeError):
+            insert_data["sentiment_score"] = None
 
     try:
         result = sb.table("articles").insert(insert_data).execute()
@@ -559,10 +536,8 @@ def save_article(
 
     article_id = result.data[0]["id"]
 
-    # 5. Batch insert junction tables
     cache = _load_master_cache()
 
-    # Categories
     cat_rows = []
     for cat in classification:
         cat_id = cache["categories"].get(cat.get("slug"))
@@ -579,7 +554,6 @@ def save_article(
         except Exception as exc:
             logger.warning(f"[CAT-FK] {article_id[:8]}: {exc}")
 
-    # Commissions
     com_rows = []
     for c in mappings.get("commissions", []):
         cid = cache["commissions"].get(c.get("code"))
@@ -595,7 +569,6 @@ def save_article(
         except Exception as exc:
             logger.warning(f"[COM-FK] {article_id[:8]}: {exc}")
 
-    # Factions
     fac_rows = []
     for f in mappings.get("factions", []):
         fid = cache["factions"].get(f.get("code"))
@@ -611,7 +584,6 @@ def save_article(
         except Exception as exc:
             logger.warning(f"[FAC-FK] {article_id[:8]}: {exc}")
 
-    # Dapils
     dap_rows = []
     for d in mappings.get("dapils", []):
         did = cache["dapils"].get(d.get("dapil_number"))
@@ -626,7 +598,6 @@ def save_article(
         except Exception as exc:
             logger.warning(f"[DAP-FK] {article_id[:8]}: {exc}")
 
-    # Members (schema-aware)
     members = mappings.get("members") or []
     if members:
         saved_members = save_article_members(article_id, members)
@@ -643,21 +614,20 @@ def save_article(
 
 
 # =====================================================
-# BATCH SAVE — FIX v2.3: schema-aware, idempotent
+# BATCH SAVE — v2.4: + sentiment
 # =====================================================
 def save_articles_batch(articles: list[dict], source_cfg: dict) -> dict:
-    """Batch upsert artikel + relasi — schema v2.2 aware, idempotent.
+    """Batch upsert artikel + relasi — schema-aware, idempotent.
 
-    Pemetaan field (input scraper → kolom DB v2.2):
+    Pemetaan field (input scraper → kolom DB):
       link            → canonical_url
-      (computed)      → url_hash   (SHA256 dari canonical_url)
+      (computed)      → url_hash   (SHA256)
       summary         → excerpt
       content         → content_clean
       image           → thumbnail_url
       date            → published_at
-      source_name     → source_id (via _get_or_create_source)
-      source_domain   → (dipakai untuk lookup source)
-      (filter redudansi) → tidak menyimpan kolom yg tidak ada
+      sentiment       → sentiment        (v2.4, kalau kolom ada)
+      sentiment_score → sentiment_score  (v2.4, kalau kolom ada)
     """
     if not articles:
         return {
@@ -675,7 +645,6 @@ def save_articles_batch(articles: list[dict], source_cfg: dict) -> dict:
         "reasons": {},
     }
 
-    # 1. Siapkan payload artikel (schema-aware)
     payloads: list[dict] = []
     source_name = source_cfg.get("name") or "unknown"
     source_domain = (
@@ -693,6 +662,10 @@ def save_articles_batch(articles: list[dict], source_cfg: dict) -> dict:
         stats["errors"] = len(articles)
         return stats
 
+    # Schema-aware flag untuk sentiment (v2.4)
+    has_sentiment = _has_column("articles", "sentiment")
+    has_sentiment_score = _has_column("articles", "sentiment_score")
+
     for a in articles:
         link = (a.get("link") or a.get("canonical_url") or "").strip()
         title = (a.get("title") or "").strip()
@@ -708,13 +681,12 @@ def save_articles_batch(articles: list[dict], source_cfg: dict) -> dict:
         ).strip()
         excerpt = (a.get("summary") or _extract_excerpt(content_clean)).strip()
         published_at = a.get("date") or a.get("published_at")
-        # Normalisasi "YYYY-MM-DD" → ISO timestamp
         if published_at and len(published_at) == 10:
             published_at = f"{published_at}T00:00:00+07:00"
         if not published_at:
             published_at = datetime.now(WIB).isoformat()
 
-        payloads.append({
+        payload = {
             "source_id": source_id,
             "canonical_url": link,
             "url_hash": _url_hash(link),
@@ -727,13 +699,25 @@ def save_articles_batch(articles: list[dict], source_cfg: dict) -> dict:
             "relevance_score": float(a.get("relevance_score") or 0),
             "curation_status": a.get("curation_status") or "PENDING_REVIEW",
             "matched_keywords": a.get("matched_keywords") or [],
-        })
+        }
+
+        # === v2.4: sentiment (schema-aware) ===
+        if has_sentiment:
+            payload["sentiment"] = a.get("sentiment")
+        if has_sentiment_score:
+            try:
+                sc = a.get("sentiment_score")
+                payload["sentiment_score"] = (
+                    float(sc) if sc is not None else None
+                )
+            except (ValueError, TypeError):
+                payload["sentiment_score"] = None
+
+        payloads.append(payload)
 
     if not payloads:
         return stats
 
-    # 2. Upsert artikel — on_conflict="url_hash" → idempotent
-    #    Pakai batch kecil untuk menghindari payload size limit
     saved_rows: list[dict] = []
     BATCH = 50
     for i in range(0, len(payloads), BATCH):
@@ -757,13 +741,11 @@ def save_articles_batch(articles: list[dict], source_cfg: dict) -> dict:
     if not saved_rows:
         return stats
 
-    # 3. Upsert relasi (categories/commissions/factions/dapils/members)
     try:
         _upsert_relations(sb, saved_rows, articles)
     except Exception as exc:
         log.warning("_upsert_relations gagal (non-fatal): %s", exc)
 
-    # 4. Cluster detection (opsional)
     if CLUSTERING_ENABLED:
         try:
             _detect_clusters(sb, saved_rows, articles)
@@ -774,7 +756,6 @@ def save_articles_batch(articles: list[dict], source_cfg: dict) -> dict:
 
 
 def _derive_source_domain(source_cfg: dict) -> str | None:
-    """Ambil domain dari config sumber. Fallback ke urlparse."""
     if source_cfg.get("domain"):
         return source_cfg["domain"]
     url = source_cfg.get("url") or ""
@@ -787,22 +768,16 @@ def _derive_source_domain(source_cfg: dict) -> str | None:
 
 
 # =====================================================
-# FIX v2.3 — _upsert_relations schema-aware
+# _upsert_relations
 # =====================================================
 def _upsert_relations(
     sb,
     saved_articles: list[dict],
     enriched_articles: list[dict],
 ):
-    """Upsert relasi artikel ↔ categories/commissions/factions/dapils/members.
-
-    Schema-aware: resolve slug/code → *_id via `_load_master_cache()`,
-    konsisten dengan FK constraint schema v2.2.
-    """
     if not saved_articles or not enriched_articles:
         return
 
-    # Map url_hash → article_id (v2.2 pakai url_hash, bukan link_hash)
     hash_to_id: dict[str, str] = {}
     for row in saved_articles:
         h = row.get("url_hash")
@@ -815,12 +790,11 @@ def _upsert_relations(
 
     cache = _load_master_cache()
 
-    # Kumpulkan payload relasi
     rel_categories: list[dict] = []
     rel_commissions: list[dict] = []
     rel_factions: list[dict] = []
     rel_dapils: list[dict] = []
-    rel_members_input: list[tuple[str, dict]] = []  # (article_id, member_dict)
+    rel_members_input: list[tuple[str, dict]] = []
 
     for art in enriched_articles:
         link = (art.get("link") or art.get("canonical_url") or "").strip()
@@ -830,7 +804,6 @@ def _upsert_relations(
         if not art_id:
             continue
 
-        # Categories: slug → category_id
         for cat in (art.get("categories") or []):
             if not isinstance(cat, dict):
                 continue
@@ -844,7 +817,6 @@ def _upsert_relations(
                 "category_score": float(cat.get("score") or 0),
             })
 
-        # Commissions: code → commission_id
         for com in (art.get("commissions") or []):
             if not isinstance(com, dict) or not com.get("code"):
                 continue
@@ -857,7 +829,6 @@ def _upsert_relations(
                 "mention_count": int(com.get("mention_count") or 0),
             })
 
-        # Factions: code → faction_id
         for fac in (art.get("factions") or []):
             if not isinstance(fac, dict) or not fac.get("code"):
                 continue
@@ -870,7 +841,6 @@ def _upsert_relations(
                 "mention_count": int(fac.get("mention_count") or 0),
             })
 
-        # Dapils: dapil_number → dapil_id
         for dap in (art.get("dapils") or []):
             if not isinstance(dap, dict) or not dap.get("dapil_number"):
                 continue
@@ -886,12 +856,10 @@ def _upsert_relations(
                 "dapil_id": did,
             })
 
-        # Members: simpan via save_article_members (schema-aware)
         for mem in (art.get("members") or []):
             if isinstance(mem, dict):
                 rel_members_input.append((art_id, mem))
 
-    # Helper: upsert batch
     def _bulk_upsert(table: str, payloads: list[dict], on_conflict: str):
         if not payloads:
             return
@@ -917,7 +885,6 @@ def _upsert_relations(
     _bulk_upsert("article_dapils", rel_dapils,
                  on_conflict="article_id,dapil_id")
 
-    # Members: group per article → save_article_members
     by_article: dict[str, list[dict]] = {}
     for art_id, mem in rel_members_input:
         by_article.setdefault(art_id, []).append(mem)
@@ -929,7 +896,7 @@ def _upsert_relations(
 
 
 # =====================================================
-# FIX v2.3 — _detect_clusters: pakai judul + threshold Jaccard
+# _detect_clusters
 # =====================================================
 def _detect_clusters(
     sb,
@@ -938,15 +905,6 @@ def _detect_clusters(
     window_hours: int = 48,
     threshold: float = 0.5,
 ):
-    """Deteksi klaster berita multi-media (headline mirip dalam window jam).
-
-    Sederhana & tanpa dependency eksternal:
-      - Normalisasi judul → set token (buang stopwords ID/EN)
-      - Jaccard similarity ≥ threshold → klaster
-      - Cluster dengan ≥2 artikel → insert ke `news_clusters`
-
-    Aman kalau tabel `news_clusters` belum ada → log warning & return.
-    """
     if not saved_articles:
         return
 
@@ -1013,12 +971,6 @@ def _detect_clusters(
         if len(members) < 2:
             continue
 
-        # Unique source_id
-        unique_sources = {m.get("source_id") for m in members if m.get("source_id")}
-        if len(unique_sources) < 2:
-            # Hanya 1 media → bukan multi-media, tapi tetap klaster headline
-            pass
-
         pubs = [m.get("published_at") for m in members if m.get("published_at")]
         first_pub = min(pubs) if pubs else None
         last_pub = max(pubs) if pubs else None
@@ -1035,14 +987,12 @@ def _detect_clusters(
             if not cluster_id:
                 continue
 
-            # Update semua anggota
             member_ids = [m["id"] for m in members]
             sb.table("articles").update({
                 "cluster_id": cluster_id,
                 "is_cluster_primary": False,
             }).in_("id", member_ids).execute()
 
-            # Set primary
             sb.table("articles").update({
                 "is_cluster_primary": True,
             }).eq("id", art_i["id"]).execute()
@@ -1052,7 +1002,7 @@ def _detect_clusters(
             clusters_created += 1
         except Exception as exc:
             log.warning("_detect_clusters: insert klaster gagal: %s", exc)
-            break  # tabel mungkin belum ada
+            break
 
     if clusters_created:
         log.info("_detect_clusters: %d klaster baru", clusters_created)
@@ -1062,7 +1012,6 @@ def _detect_clusters(
 # QUERY — STATS & LIST
 # =====================================================
 def query_stats() -> dict:
-    """Statistik cepat dari DB."""
     sb = get_client()
     counts = {}
 
@@ -1094,7 +1043,6 @@ def query_articles(
     limit=50,
     offset=0,
 ):
-    """Query artikel dengan multi-filter. FK column = *_id (schema v2.2)."""
     sb = get_client()
     statuses = [s.strip() for s in status.split(",")]
 
@@ -1127,7 +1075,6 @@ def query_articles(
 
 
 def query_clusters(limit: int = 10) -> list:
-    """Klaster berita multi-media."""
     sb = get_client()
     try:
         res = (
@@ -1144,7 +1091,6 @@ def query_clusters(limit: int = 10) -> list:
 
 
 def query_article_by_url(url: str) -> dict | None:
-    """Cari artikel berdasarkan URL (kolom canonical_url)."""
     if not _ENABLED or not url:
         return None
     try:
@@ -1166,7 +1112,6 @@ def query_article_by_url(url: str) -> dict | None:
 # FITUR: MEMBERS
 # =====================================================
 def seed_members() -> dict:
-    """Seed/upsert data anggota DPRD & ASN ke Supabase."""
     from members_master import MEMBERS_MASTER
 
     if not _ENABLED:
@@ -1211,7 +1156,6 @@ def seed_members() -> dict:
 
 
 def get_all_members() -> list[dict]:
-    """Ambil semua anggota dari Supabase (fallback ke MEMBERS_MASTER)."""
     if not _ENABLED:
         from members_master import MEMBERS_MASTER
         return MEMBERS_MASTER
@@ -1232,7 +1176,6 @@ def get_all_members() -> list[dict]:
 
 
 def get_member_by_name(name: str) -> dict | None:
-    """Cari anggota berdasarkan nama parsial (Supabase dulu, fallback lokal)."""
     if not name:
         return None
     try:
@@ -1259,13 +1202,6 @@ def get_member_by_name(name: str) -> dict | None:
 
 
 def _find_member_ids(member_name: str) -> list[str]:
-    """Cari member ID berdasarkan nama atau alias (case-insensitive).
-
-    Urutan fallback:
-    1. Exact ilike full_name
-    2. Alias contains (Postgres array contains)
-    3. Fuzzy substring match di Python
-    """
     sb = get_client()
     name_clean = member_name.strip()
     name_lower = name_clean.lower()
@@ -1314,7 +1250,6 @@ def _find_member_ids(member_name: str) -> list[str]:
 def save_article_members(
     article_id: str, members_found: list[dict]
 ) -> int:
-    """Simpan relasi artikel → anggota (schema-aware)."""
     if not _ENABLED or not article_id or not members_found:
         return 0
 
@@ -1377,7 +1312,6 @@ def query_articles_by_member(
     include_relations: bool = True,
     include_discarded: bool = False,
 ) -> list[dict]:
-    """Query artikel terkait member — schema-aware."""
     sb = get_client()
 
     member_ids = _find_member_ids(member_name)
@@ -1466,7 +1400,6 @@ def query_articles_by_member(
 
 
 def query_member_stats(member_name: str) -> dict:
-    """Statistik artikel per member — return dict, tanpa UI."""
     try:
         articles = query_articles_by_member(
             member_name, limit=1000, include_relations=True,
@@ -1523,7 +1456,6 @@ def query_member_stats(member_name: str) -> dict:
 
 
 def query_members_mention_stats(limit: int = 20) -> list[dict]:
-    """Statistik berapa kali tiap anggota disebut dalam artikel."""
     if not _ENABLED:
         return []
 
@@ -1557,10 +1489,9 @@ def query_members_mention_stats(limit: int = 20) -> list[dict]:
 
 
 # =====================================================
-# DIAGNOSTIC — schema health check untuk relasi member
+# DIAGNOSTIC
 # =====================================================
 def diagnose_member_schema() -> dict:
-    """Diagnosa tabel `members` & `article_members`."""
     sb = get_client()
     expected = {
         "members": [
