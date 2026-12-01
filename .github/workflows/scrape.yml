@@ -2,28 +2,26 @@ name: Scrape Berita DPRD Kuningan
 
 on:
   # Cron: setiap 6 jam (00:00, 06:00, 12:00, 18:00 UTC)
-  # WIB:  07:00, 13:00, 19:00, 01:00
+  # WIB: 07:00, 13:00, 19:00, 01:00
   schedule:
     - cron: '0 */6 * * *'
 
-  # Manual trigger via UI / gh CLI / Edge Function
   workflow_dispatch:
     inputs:
       fetch_detail:
         description: 'Fetch halaman detail artikel (true=lambat lengkap, false=cepat ringkas)'
         required: false
-        default: 'false'        # ← default false untuk cepat
+        default: 'false'
         type: choice
         options:
-          - 'false'             # ← default
+          - 'false'
           - 'true'
       max_pages:
         description: 'Max halaman per sumber (kosong = pakai config, 2-3 = cepat)'
         required: false
-        default: '2'            # ← default 2 halaman
+        default: '2'
         type: string
 
-  # Auto-trigger saat kode scraping berubah
   push:
     branches: [main]
     paths:
@@ -53,7 +51,7 @@ permissions:
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 45       # ← turunkan dari 90 (cukup untuk 5-10 menit)
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -81,14 +79,11 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          # Default: fetch_detail=false, max_pages=2 (untuk kecepatan)
           FETCH_DETAIL_ENABLED: ${{ github.event.inputs.fetch_detail || 'false' }}
           MAX_PAGES_OVERRIDE: ${{ github.event.inputs.max_pages || '2' }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
-          # Skip sumber pemerintah yang block IP luar Indonesia
           SKIP_GOV_SOURCES: 'true'
-          # Mode headless (no color, exit code)
           CI: 'true'
           TZ: Asia/Jakarta
         run: |
@@ -116,154 +111,15 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-      - name: Notify failure
-        if: failure()
-        run: |
-          echo "❌ Scraping gagal pada run #${{ github.run_number }}"
-          echo "Run ID: ${{ github.run_id }}"
-          echo "Cek: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-
-      -name: Scrape Berita DPRD Kuningan
-
-on:
-  # Cron: setiap 6 jam (00:00, 06:00, 12:00, 18:00 UTC)
-  # WIB:  07:00, 13:00, 19:00, 01:00
-  schedule:
-    - cron: '0 */6 * * *'
-
-  # Manual trigger via UI / gh CLI / Edge Function
-  workflow_dispatch:
-    inputs:
-      fetch_detail:
-        description: 'Fetch halaman detail artikel (true=lambat lengkap, false=cepat ringkas)'
-        required: false
-        default: 'false'        # ← default false untuk cepat
-        type: choice
-        options:
-          - 'false'             # ← default
-          - 'true'
-      max_pages:
-        description: 'Max halaman per sumber (kosong = pakai config, 2-3 = cepat)'
-        required: false
-        default: '2'            # ← default 2 halaman
-        type: string
-
-  # Auto-trigger saat kode scraping berubah
-  push:
-    branches: [main]
-    paths:
-      - 'main.py'
-      - 'scraper.py'
-      - 'filter_dprd.py'
-      - 'config.py'
-      - 'supabase_client.py'
-      - 'scoring.py'
-      - 'categorizer.py'
-      - 'dimension_mapper.py'
-      - 'sentiment.py'
-      - 'analytics.py'
-      - 'members_master.py'
-      - 'export_html.py'
-      - 'preview.py'
-      - 'requirements.txt'
-      - '.github/workflows/scrape.yml'
-
-concurrency:
-  group: scrape-kuningan
-  cancel-in-progress: false
-
-permissions:
-  contents: read
-
-jobs:
-  scrape:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45       # ← cukup untuk 5-10 menit run normal
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          cache: 'pip'
-          cache-dependency-path: requirements.txt
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Validate environment
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-        run: python scripts/healthcheck.py
-
-      - name: Run scraping pipeline (main.py)
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          # Default: fetch_detail=false, max_pages=2 (untuk kecepatan)
-          FETCH_DETAIL_ENABLED: ${{ github.event.inputs.fetch_detail || 'false' }}
-          MAX_PAGES_OVERRIDE: ${{ github.event.inputs.max_pages || '2' }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-          GITHUB_RUN_NUMBER: ${{ github.run_number }}
-          # Skip sumber pemerintah yang block IP luar Indonesia
-          SKIP_GOV_SOURCES: 'true'
-          # Mode headless (no color, exit code)
-          CI: 'true'
-          TZ: Asia/Jakarta
-        run: |
-          python main.py
-
-      - name: Upload logs as artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: scrape-logs-${{ github.run_number }}
-          path: logs/
-          retention-days: 14
-          if-no-files-found: ignore
-
-      - name: Upload hasil scraping as artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: scrape-hasil-${{ github.run_number }}
-          path: |
-            hasil_dprd_kuningan.json
-            hasil_dprd_kuningan_*.json
-            hasil_dprd_kuningan_*.html
-            statistik_dprd_kuningan_*.json
-          retention-days: 14
-          if-no-files-found: ignore
-
-      # ---------------------------------------------------
-      # BARU: tandai partial sebagai warning (bukan failure)
-      # Opsional — boleh dihapus tanpa mengubah alur.
-      # ---------------------------------------------------
       - name: Warn if partial
         if: success()
         run: |
           STATS=$(ls -t statistik_dprd_kuningan_*.json 2>/dev/null | head -1)
           if [ -z "$STATS" ]; then
-            echo "Tidak ada stats file — skip."
+            echo "Tidak ada stats file - skip."
             exit 0
           fi
-          FAILED=$(python - <<'PY'
-import json, glob, os
-files = sorted(glob.glob("statistik_dprd_kuningan_*.json"))
-if not files:
-    print(0); raise SystemExit
-with open(files[-1], encoding="utf-8") as f:
-    d = json.load(f)
-s = d.get("sources", []) or []
-print(sum(1 for r in s if r.get("status") in ("error", "exception")))
-PY
-)
+          FAILED=$(python -c "import json,glob; fs=sorted(glob.glob('statistik_dprd_kuningan_*.json')); d=json.load(open(fs[-1])); s=d.get('sources',[]) or []; print(sum(1 for r in s if r.get('status') in ('error','exception')))")
           if [ "$FAILED" -gt 0 ]; then
             echo "::warning title=Partial scrape::$FAILED sumber gagal, tapi output tetap valid (exit 0)"
           else
@@ -273,14 +129,14 @@ PY
       - name: Notify failure
         if: failure()
         run: |
-          echo "❌ Scraping gagal pada run #${{ github.run_number }}"
+          echo "Scraping gagal pada run #${{ github.run_number }}"
           echo "Run ID: ${{ github.run_id }}"
           echo "Cek: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
       - name: Summary
         if: always()
         run: |
-          echo "## 📊 Scrape Summary" >> $GITHUB_STEP_SUMMARY
+          echo "## Scrape Summary" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Item | Value |" >> $GITHUB_STEP_SUMMARY
           echo "|------|-------|" >> $GITHUB_STEP_SUMMARY
