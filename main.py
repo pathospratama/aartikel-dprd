@@ -17,6 +17,12 @@ CI HEADLESS SUPPORT (v3):
 - Env FETCH_DETAIL_ENABLED: override config.FETCH_DETAIL_ENABLED
   (false = 3-5 menit, true = 12-26 menit)
 - Env CI / GITHUB_ACTIONS: mode headless (no color, exit code)
+
+CI EXIT CODE (v5 — fix partial=false):
+- exit 0 = sukses total ATAU partial (output tetap dihasilkan)
+- exit 1 = fatal (semua sumber gagal)
+- Partial TIDAK lagi dianggap fatal (sebelumnya exit 2 → bikin job FAILED)
+- Stats file divalidasi mtime agar tidak baca file basi dari run lama
 """
 import json
 import logging
@@ -494,6 +500,95 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
         )
 
 
+# =====================================================
+# HELPERS: CI EXIT CODE (v5)
+# =====================================================
+def _append_step_summary(msg: str):
+    """Tulis ke $GITHUB_STEP_SUMMARY kalau ada (muncul di UI Actions)."""
+    path = os.getenv("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(msg.rstrip() + "\n")
+    except OSError:
+        pass
+
+
+def _find_fresh_stats_file(min_mtime: float):
+    """Cari file statistik_dprd_kuningan_*.json yang dibuat SETELAH min_mtime.
+
+    Tujuan: hindari baca file basi dari run sebelumnya (glob bisa acak).
+    Return: (path, data) atau (None, None) kalau tidak ada yang fresh.
+    """
+    import glob
+    candidates = sorted(glob.glob("statistik_dprd_kuningan_*.json"))
+    for path in reversed(candidates):
+        try:
+            if os.path.getmtime(path) >= min_mtime - 2:
+                with open(path, encoding="utf-8") as f:
+                    return path, json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+    return None, None
+
+
+def _evaluate_ci_exit_code(run_started_at: float) -> int:
+    """Tentukan exit code CI berdasarkan hasil run.
+
+    Return:
+      0 = sukses total ATAU partial (output tetap dihasilkan)
+      1 = fatal (semua sumber gagal)
+    """
+    path, data = _find_fresh_stats_file(run_started_at)
+
+    if not path or not data:
+        msg = (
+            "> ⚠️ CI exit-code: tidak ada stats file fresh "
+            "(mungkin semua sumber di-skip) → exit 0"
+        )
+        print(msg[2:])
+        _append_step_summary(msg)
+        return 0
+
+    sources = data.get("sources", []) or []
+    total = len(sources)
+    if total == 0:
+        msg = "> ⚠️ CI exit-code: stats kosong (0 sumber) → exit 0"
+        print(msg[2:])
+        _append_step_summary(msg)
+        return 0
+
+    failed = sum(
+        1 for r in sources
+        if r.get("status") in ("error", "exception")
+    )
+
+    if failed == total:
+        msg = (
+            f"> ❌ CI exit-code: SEMUA sumber gagal ({failed}/{total}) "
+            f"→ exit 1 (fatal)"
+        )
+        print(msg[2:])
+        _append_step_summary(msg)
+        return 1
+
+    if failed > 0:
+        msg = (
+            f"> ⚠️ CI exit-code: PARTIAL — {failed}/{total} sumber gagal, "
+            f"tapi output tetap dihasilkan → exit 0 (tidak dianggap fatal)"
+        )
+        print(msg[2:])
+        _append_step_summary(msg)
+        return 0
+
+    print(f"✅ CI exit-code: semua {total} sumber OK → exit 0")
+    return 0
+
+
+# =====================================================
+# ENTRY POINT
+# =====================================================
 if __name__ == "__main__":
     seed_only = "--seed" in sys.argv
     skip_supabase = "--no-supabase" in sys.argv
@@ -510,28 +605,12 @@ if __name__ == "__main__":
         except Exception:
             pass
 
+    # Catat waktu mulai — dipakai untuk validasi stats file "fresh"
+    _run_started_at = datetime.now().timestamp()
+
     main(seed_only=seed_only, skip_supabase=skip_supabase)
 
-    # CI exit code: 0 sukses, 1 fatal, 2 partial
     if is_ci:
-        try:
-            import glob
-            stats_files = sorted(glob.glob("statistik_dprd_kuningan_*.json"))
-            if stats_files:
-                with open(stats_files[-1], encoding="utf-8") as _f:
-                    _stats = json.load(_f)
-                sources = _stats.get("sources", [])
-                if sources:
-                    failed = sum(
-                        1 for r in sources
-                        if r.get("status") in ("error", "exception")
-                    )
-                    total = len(sources)
-                    if failed == total:
-                        sys.exit(1)  # Semua gagal = fatal
-                    if failed > 0:
-                        sys.exit(2)  # Partial
-        except Exception:
-            pass
+        sys.exit(_evaluate_ci_exit_code(_run_started_at))
 
-    sys.exit(0)  # Sukses total
+    sys.exit(0)
