@@ -46,8 +46,19 @@ def analyze_sentiment(article: dict) -> dict:
         "positive_hits": pos_hits[:10],
         "negative_hits": neg_hits[:10],
     }
-
-
+def analyze_sentiment(article: dict) -> dict:
+    ...
+    # Tambahkan ini sebelum return:
+    sentiment_score = pos_score - neg_score
+    
+    return {
+        "label": label,
+        "positive_score": pos_score,
+        "negative_score": neg_score,
+        "sentiment_score": sentiment_score,  # ← BARU
+        "positive_hits": pos_hits[:10],
+        "negative_hits": neg_hits[:10],
+    }
 def add_sentiment_to_articles(articles: list[dict]) -> list[dict]:
     for a in articles:
         a["sentiment"] = analyze_sentiment(a)
