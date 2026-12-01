@@ -1,6 +1,14 @@
-"""Fetcher & parser HTML — v9 FINAL FIXED.
+"""Fetcher & parser HTML — v10 FINAL (fix tanggal + jam).
 
-Perbaikan kunci v9:
+Perbaikan kunci v10 (di atas v9):
+- FIX: `_parse_date()` sekarang preserve JAM (bukan hanya tanggal)
+  * Prioritas 1: ISO datetime (YYYY-MM-DDTHH:MM:SS+TZ)
+  * Prioritas 2: "30 November 2026 14:35 WIB"
+  * Prioritas 3: tanggal saja (fallback, default midnight)
+- FIX: `_extract_date_from_soup()` sekarang return jam dari JSON-LD
+  (datePublished biasanya ISO datetime dengan jam)
+
+Perbaikan v9 (dipertahankan):
 - FIX UTAMA: deteksi & recovery binary garbage (gzip/brotli tidak ter-decompress)
 - safe_get() retry 2x dengan verifikasi content encoding
 - Manual gzip decompress fallback jika requests gagal decompress
@@ -40,7 +48,6 @@ except ImportError:
 
 log = logging.getLogger("scraper")
 
-# Kurangi noise HTTPX/urllib3
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("urllib3").setLevel(logging.WARNING)
@@ -124,7 +131,6 @@ def _is_challenge_page(html: str) -> bool:
         ".media-title, .headline-title, .fl-post-title, .card-title"
     )
 
-    # Marker challenge yang unmistakable
     unmistakable = (
         "just a moment...", "checking your browser", "cf-browser-verification",
         "please complete the security check", "verify you are human",
@@ -133,7 +139,6 @@ def _is_challenge_page(html: str) -> bool:
     if any(marker in low for marker in unmistakable):
         return True
 
-    # Wait title (halaman perantara)
     wait_title = any(term in title for term in (
         "mohon tunggu sebentar", "sedang memeriksa browser", "please wait",
         "harap tunggu", "sedang memuat halaman",
@@ -141,7 +146,6 @@ def _is_challenge_page(html: str) -> bool:
     if wait_title and not article_nodes:
         return True
 
-    # Explicit markers + no articles
     explicit_markers = (
         "attention required! | cloudflare", "cloudflare ray id",
         "incapsula incident id", "sucuri website firewall",
@@ -257,7 +261,6 @@ def safe_get(url: str):
                     time.sleep(1.0)
                     continue
 
-                # === FIX UTAMA: Verifikasi encoding & content ===
                 raw_bytes = response.content
                 if not raw_bytes:
                     last_reason = "HTTP 200 tetapi body kosong"
@@ -267,7 +270,6 @@ def safe_get(url: str):
                         continue
                     return None
 
-                # Pastikan encoding di-set dengan benar
                 try:
                     if response.encoding is None or response.encoding.lower() in (
                         "iso-8859-1", "latin-1"
@@ -286,7 +288,6 @@ def safe_get(url: str):
                     log.error("DECODE GAGAL | url=%s | %s", url, last_reason)
                     return None
 
-                # Deteksi binary garbage (compressed tidak ter-decompress)
                 sample = text[:2000]
                 printable_ratio = sum(
                     1 for c in sample if c.isprintable() or c in "\n\r\t"
@@ -306,7 +307,6 @@ def safe_get(url: str):
                         url, last_reason, len(raw_bytes),
                     )
 
-                    # Coba manual decompress untuk gzip
                     enc_lower = content_encoding.lower()
                     recovered = False
                     if enc_lower in ("gzip", "x-gzip"):
@@ -352,7 +352,6 @@ def safe_get(url: str):
                         response._content = text.encode("utf-8", errors="replace")
                         response.encoding = "utf-8"
 
-                # Cek challenge page
                 if _is_challenge_page(response.text):
                     title_soup = BeautifulSoup(response.text, "lxml")
                     title = _txt(title_soup.title) or "(tanpa title)"
@@ -364,8 +363,6 @@ def safe_get(url: str):
                     log.warning("FETCH DITAHAN | url=%s | %s", url, last_reason)
                     return None
 
-                # Validasi final: harus ada tag HTML
-                                # Validasi final: HTML/XML/JSON semuanya valid
                 final_text = response.text.strip()
                 if final_text.startswith("\ufeff"):
                     final_text = final_text.lstrip("\ufeff")
@@ -471,7 +468,6 @@ def _extract_image(tag, base_url: str):
     if tag is None:
         return None
 
-    # 1. Lazy-load attributes
     lazy_attrs = (
         "data-src", "data-lazy-src", "data-original", "data-lazy",
         "data-url", "data-image", "data-img", "data-original-src",
@@ -484,7 +480,6 @@ def _extract_image(tag, base_url: str):
             if u:
                 return u
 
-    # 2. srcset
     for attr in ("srcset", "data-srcset"):
         srcset = tag.get(attr)
         if srcset:
@@ -516,14 +511,12 @@ def _extract_image(tag, base_url: str):
                 if u:
                     return u
 
-    # 3. src biasa
     src = tag.get("src")
     if src:
         s_low = src.lower().split("?")[0]
         if any(s_low.endswith(e) for e in _IMAGE_EXT):
             return _normalize_url(src, base_url)
 
-    # 4. Background-image di style
     style = tag.get("style") or ""
     m = re.search(
         r"background(?:-image)?\s*:\s*url\(['\"]?([^'\")]+)['\"]?\)",
@@ -532,7 +525,6 @@ def _extract_image(tag, base_url: str):
     if m:
         return _normalize_url(m.group(1).strip(), base_url)
 
-    # 5. Background di parent
     parent = tag.parent
     if parent and getattr(parent, "get", None):
         pstyle = parent.get("style") or ""
@@ -632,25 +624,51 @@ def _extract_all_images_from_soup(soup: BeautifulSoup, base_url: str) -> list:
 
 
 # =====================================================
-# Parse tanggal
+# Parse tanggal — FIX v10: preserve JAM
 # =====================================================
 def _parse_date(raw: str):
+    """Parse tanggal + jam dari string. Return ISO string atau None.
+
+    Prioritas:
+      1. ISO datetime lengkap (YYYY-MM-DDTHH:MM:SS+TZ) — paling akurat
+      2. "30 November 2026 14:35 WIB" — dengan jam
+      3. Tanggal saja (YYYY-MM-DD / DD/MM/YYYY) — default midnight
+      4. Fuzzy dateparser (fallback terakhir)
+    """
     if not raw:
         return None
-    raw = raw.strip()
+    raw = str(raw).strip()
 
+    # === PRIORITAS 1: ISO datetime lengkap (paling akurat) ===
+    # Contoh: 2026-11-30T14:35:00+07:00, 2026-11-30T14:35:00Z, 2026-11-30T14:35:00
+    m = re.search(
+        r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
+        raw,
+    )
+    if m:
+        return m.group(1)
+
+    # === PRIORITAS 2: "30 November 2026 14:35 WIB" (dengan jam) ===
     m = re.search(
         r"(\d{1,2})\s+(januari|februari|maret|april|mei|juni|juli|agustus|"
-        r"september|oktober|november|desember)\s+(\d{4})",
+        r"september|oktober|november|desember)\s+(\d{4})"
+        r"(?:[\s,]+(\d{1,2})[:.](\d{2})(?::(\d{2}))?)?",
         raw, re.IGNORECASE,
     )
     if m:
-        day, bulan, year = m.groups()
+        day, bulan, year, hour, minute, second = m.groups()
         try:
-            return f"{int(year):04d}-{BULAN_ID[bulan.lower()]:02d}-{int(day):02d}"
+            base = f"{int(year):04d}-{BULAN_ID[bulan.lower()]:02d}-{int(day):02d}"
+            if hour is not None:
+                return (
+                    f"{base}T{int(hour):02d}:{int(minute or 0):02d}:"
+                    f"{int(second or 0):02d}"
+                )
+            return base
         except (KeyError, ValueError):
             pass
 
+    # === PRIORITAS 3: tanggal saja (YYYY-MM-DD / DD/MM/YYYY) ===
     m = re.search(r"(\d{4})-(\d{2})-(\d{2})", raw)
     if m:
         return m.group(0)
@@ -663,12 +681,18 @@ def _parse_date(raw: str):
         except ValueError:
             pass
 
+    # === PRIORITAS 4: fuzzy dateparser (fallback terakhir) ===
     if re.search(r"\b20\d{2}\b", raw):
         try:
-            return dateparser.parse(
+            parsed = dateparser.parse(
                 raw, fuzzy=True, dayfirst=True,
                 tzinfos={"WIB": 25200, "WITA": 28800, "WIT": 32400},
-            ).strftime("%Y-%m-%d")
+            )
+            if parsed:
+                # Preserve jam kalau dateparser berhasil parse
+                if parsed.hour or parsed.minute or parsed.second:
+                    return parsed.strftime("%Y-%m-%dT%H:%M:%S")
+                return parsed.strftime("%Y-%m-%d")
         except (ValueError, TypeError, OverflowError):
             return None
     return None
@@ -690,7 +714,7 @@ def _extract_date_from_text(text: str):
 
 
 def _extract_date_from_soup(soup: BeautifulSoup, selectors_detail: dict):
-    # JSON-LD
+    # JSON-LD — biasanya paling akurat (punya jam + tz)
     for script in soup.find_all("script", type="application/ld+json"):
         try:
             data = json.loads(script.string or "{}")
@@ -715,7 +739,7 @@ def _extract_date_from_soup(soup: BeautifulSoup, selectors_detail: dict):
                                 if date:
                                     return date
 
-    # Meta tags
+    # Meta tags (article:published_time biasanya ISO datetime)
     for attr, val in [
         ("property", "article:published_time"),
         ("property", "og:updated_time"),
@@ -997,7 +1021,6 @@ def parse_list_page(html: str, base_url: str, selectors: dict) -> list:
     for item, strict in candidate_groups:
         append_from(item, strict)
 
-    # Fallback title links
     if not results or selectors.get("fallback_title_links"):
         try:
             fallback_nodes = soup.select(
@@ -1134,7 +1157,6 @@ def _extract_content(soup: BeautifulSoup, selectors_detail: dict) -> str:
         if len(paragraphs) >= 2 and sum(len(p) for p in paragraphs) > 100:
             return "\n\n".join(paragraphs)
 
-    # Generic fallback
     generic_copy = BeautifulSoup(str(soup), "lxml")
     generic_excludes = ", ".join(part for part in (
         exclude_sel,
@@ -1280,7 +1302,6 @@ def _parse_structured_payload(resp, base_url: str) -> list:
 
     content_type = (getattr(resp, "headers", {}) or {}).get("Content-Type", "").lower()
 
-    # WordPress REST API
     if "json" in content_type or raw.startswith("[") or raw.startswith("{"):
         try:
             payload = json.loads(raw)
@@ -1355,7 +1376,6 @@ def _parse_structured_payload(resp, base_url: str) -> list:
                 })
             return out
 
-        # RSS / Atom XML
     try:
         soup = BeautifulSoup(raw, "xml")
     except Exception:
@@ -1376,22 +1396,18 @@ def _parse_structured_payload(resp, base_url: str) -> list:
             continue
         seen.add(link)
 
-        # --- Ambil content:encoded sebagai HTML mentah ---
         raw_content_html = ""
         content_enc = entry.find("content:encoded")
         if content_enc is not None and content_enc.string:
-            raw_content_html = content_enc.string  # JANGAN _txt() dulu
+            raw_content_html = content_enc.string
         elif content_enc is not None:
             raw_content_html = content_enc.get_text()
 
-        # --- Strip HTML dari content:encoded ---
         content = ""
         images = []
         if raw_content_html:
-            # Parse HTML untuk extract text + images
             try:
                 content_soup = BeautifulSoup(raw_content_html, "lxml")
-                # Extract images dulu
                 for img_tag in content_soup.select("img[src]"):
                     src = img_tag.get("src", "").strip()
                     if src:
@@ -1399,14 +1415,11 @@ def _parse_structured_payload(resp, base_url: str) -> list:
                         if _is_usable_article_image(normalized):
                             if normalized not in images:
                                 images.append(normalized)
-                # Strip jadi text
                 content = content_soup.get_text(" ", strip=True)
             except Exception:
-                # Fallback: regex strip
                 content = re.sub(r"<[^>]+>", " ", raw_content_html)
                 content = re.sub(r"\s+", " ", content).strip()
 
-        # --- Fallback: description/summary ---
         if not content:
             summary_node = entry.find(["description", "summary"])
             if summary_node is not None:
@@ -1426,14 +1439,11 @@ def _parse_structured_payload(resp, base_url: str) -> list:
                         content = re.sub(r"<[^>]+>", " ", raw_summary)
                         content = re.sub(r"\s+", " ", content).strip()
 
-        # Summary terpisah: 500 char pertama dari content
         summary = content[:500] if content else ""
 
-        # --- Date ---
         date_node = entry.find(["pubDate", "published", "updated", "dc:date"])
         date = _parse_date(_txt(date_node)) if date_node else None
 
-        # --- Image dari enclosure / media ---
         image = None
         enclosure = entry.find("enclosure")
         media_content = entry.find("media:content")
@@ -1445,17 +1455,14 @@ def _parse_structured_payload(resp, base_url: str) -> list:
         elif media_thumbnail is not None and media_thumbnail.get("url"):
             image = media_thumbnail.get("url")
 
-        # Normalize + validate
         if image:
             image = _normalize_url(image, link)
             if not _is_usable_article_image(image):
                 image = None
 
-        # Fallback: pakai gambar pertama dari content
         if not image and images:
             image = images[0]
 
-        # Pastikan images list include featured image
         if image and image not in images:
             images.insert(0, image)
 
@@ -1466,6 +1473,7 @@ def _parse_structured_payload(resp, base_url: str) -> list:
             "author": None, "detail_date": date, "category": [],
         })
     return out
+
 
 def _fetch_structured_source(source: dict) -> list:
     collected, seen = [], set()
@@ -1844,7 +1852,6 @@ def fetch_source(
             )
             continue
 
-        # === FETCH DETAIL ===
         if fetch_detail_enabled and source.get("detail"):
             content_ok = 0
             content_summary_fallback = 0
@@ -1922,7 +1929,6 @@ def fetch_source(
             "db_saved": 0,
         }
 
-    # === FALLBACK SNAPSHOT ===
     local_result = _load_local_snapshot(source, last_err)
     if local_result is not None:
         return local_result
