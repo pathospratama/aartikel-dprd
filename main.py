@@ -9,9 +9,16 @@ Perubahan final:
 - Fallback graceful jika Supabase tidak tersedia
 - Export JSON + HTML + stats di akhir
 - Mapping artikel → anggota (Nuzul Rachdy, dll.) via find_members_in_text
+
+CI HEADLESS SUPPORT (v3):
+- Env SKIP_GOV_SOURCES: skip sumber pemerintah (Bappeda/Pemkab/PPID)
+  Tapi DPRD TETAP diproses karena accessible dari GitHub Actions
+- Env MAX_PAGES_OVERRIDE: override max_pages per sumber
+- Env CI / GITHUB_ACTIONS: mode headless (no color, exit code)
 """
 import json
 import logging
+import os
 import sys
 from datetime import datetime
 from urllib.parse import urlparse
@@ -136,7 +143,6 @@ def _save_member_relations(filtered_articles: list[dict], source_name: str) -> i
     total_saved = 0
     for article in filtered_articles:
         try:
-            # Gabung title + summary + content untuk cakupan lebih luas
             text = " ".join([
                 article.get("title") or "",
                 article.get("summary") or "",
@@ -169,10 +175,19 @@ def _save_member_relations(filtered_articles: list[dict], source_name: str) -> i
 # MAIN
 # =====================================================
 def main(seed_only: bool = False, skip_supabase: bool = False):
+    # === CI HEADLESS SUPPORT ===
+    skip_gov = os.getenv("SKIP_GOV_SOURCES", "false").lower() in (
+        "1", "true", "yes"
+    )
+    max_pages_override = int(os.getenv("MAX_PAGES_OVERRIDE", "0") or 0)
+    is_ci = os.getenv("CI", "").lower() in ("1", "true") or bool(
+        os.getenv("GITHUB_ACTIONS")
+    )
+
     print_banner()
 
     # =====================================================
-    # SEED SUPABASE (master data + members)
+    # SEED SUPABASE
     # =====================================================
     if _SUPABASE_ENABLED and not skip_supabase:
         try:
@@ -204,7 +219,44 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
     total_db_saved = 0
     total_member_relations = 0
 
-    total_sources = len(SOURCES)
+    # === FILTER SUMBER (CI HEADLESS) ===
+    sources_to_process = list(SOURCES)
+
+    if skip_gov:
+        _GOV_BLOCKED_NAMES = {
+            "Bappeda Kuningan",
+            "Pemkab Kuningan — Kategori Daerah",
+            "Pemkab Kuningan — Publikasi Berita",
+            "Pemkab Kuningan — Publikasi Pengumuman",
+            "PPID Kuningan",
+        }
+        filtered_sources = []
+        skipped_count = 0
+        for s in sources_to_process:
+            name_s = s.get("name", "")
+            url_s = (s.get("url") or "").lower()
+            if "DPRD Kuningan" in name_s or "dprd.kuningankab" in url_s:
+                filtered_sources.append(s)
+                console.print(f"[dim]✅ KEEP {name_s} (DPRD accessible dari CI)[/dim]")
+                continue
+            if name_s in _GOV_BLOCKED_NAMES:
+                console.print(f"[dim]⏭️  SKIP {name_s} (block IP luar ID)[/dim]")
+                skipped_count += 1
+                continue
+            filtered_sources.append(s)
+        sources_to_process = filtered_sources
+        console.print(
+            f"[yellow]⏭️  SKIP_GOV_SOURCES=true → skip {skipped_count} gov source[/yellow]"
+        )
+
+    if max_pages_override > 0:
+        for s in sources_to_process:
+            s["max_pages"] = min(s.get("max_pages", 10), max_pages_override)
+        console.print(
+            f"[yellow]📄 MAX_PAGES_OVERRIDE={max_pages_override}[/yellow]"
+        )
+
+    total_sources = len(sources_to_process)
     console.print(
         f"\n[bold cyan]🔍 Scraping [yellow]{total_sources}[/yellow] sumber "
         f"(TANPA BATASAN halaman)...[/bold cyan]"
@@ -217,7 +269,7 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
     # =====================================================
     # LOOP SUMBER
     # =====================================================
-    for i, src in enumerate(SOURCES, 1):
+    for i, src in enumerate(sources_to_process, 1):
         name = src.get("name", f"src_{i}")
         is_official = src.get("is_official", False)
         trust = SOURCE_TRUST.get(name, 0.7)
@@ -270,7 +322,7 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
         result.setdefault("status", "ok")
         result.setdefault("count", len(raw))
 
-        # --- Persist ke Supabase (BATCH) ---
+        # --- Persist ke Supabase ---
         db_saved = 0
         if use_supabase and filtered:
             try:
@@ -323,7 +375,7 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
         _write_json("hasil_dprd_kuningan.json", output_articles)
 
     # =====================================================
-    # RINGKASAN SUMBER
+    # RINGKASAN
     # =====================================================
     console.print("\n" + "=" * 70)
     t = Table(title="📡 Ringkasan Sumber", show_lines=False, expand=True)
@@ -390,9 +442,7 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
                     "total_member_relations": total_member_relations,
                 },
             },
-            f,
-            ensure_ascii=False,
-            indent=2,
+            f, ensure_ascii=False, indent=2,
         )
 
     try:
@@ -402,7 +452,7 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
         exported = 0
 
     # =====================================================
-    # FINAL SUMMARY
+    # FINAL
     # =====================================================
     console.print("\n[bold green]🎉 SELESAI![/bold green]")
     console.print(f"💾 JSON: {json_path}")
@@ -416,11 +466,48 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
     if use_members and total_member_relations > 0:
         console.print(
             f"👥 Relasi anggota: [cyan]{total_member_relations}[/cyan] total "
-            f"(dari {len(SOURCES)} sumber)"
+            f"(dari {len(sources_to_process)} sumber)"
         )
 
 
 if __name__ == "__main__":
     seed_only = "--seed" in sys.argv
     skip_supabase = "--no-supabase" in sys.argv
+
+    is_ci = os.getenv("CI", "").lower() in ("1", "true") or bool(
+        os.getenv("GITHUB_ACTIONS")
+    )
+
+    # CI: matikan color
+    if is_ci:
+        try:
+            from rich.console import Console as _C
+            console = _C(force_terminal=False, no_color=True, width=200)
+        except Exception:
+            pass
+
     main(seed_only=seed_only, skip_supabase=skip_supabase)
+
+    # CI exit code
+    if is_ci:
+        try:
+            import glob
+            stats_files = sorted(glob.glob("statistik_dprd_kuningan_*.json"))
+            if stats_files:
+                with open(stats_files[-1], encoding="utf-8") as _f:
+                    _stats = json.load(_f)
+                sources = _stats.get("sources", [])
+                if sources:
+                    failed = sum(
+                        1 for r in sources
+                        if r.get("status") in ("error", "exception")
+                    )
+                    total = len(sources)
+                    if failed == total:
+                        sys.exit(1)
+                    if failed > 0:
+                        sys.exit(2)
+        except Exception:
+            pass
+
+    sys.exit(0)
