@@ -1,5 +1,9 @@
-"""Analisis sentimen — versi word-boundary (hindari false positive)."""
+"""Analisis sentimen — versi word-boundary (hindari false positive).
+
+v3: tambah `sentiment_score` (positive_score - negative_score).
+"""
 import re
+
 from config import SENTIMENT_KEYWORDS
 
 
@@ -7,11 +11,18 @@ def _build_pattern(keyword: str) -> re.Pattern:
     return re.compile(r"\b" + re.escape(keyword) + r"\b", re.IGNORECASE)
 
 
-_POS_PATTERNS = {kw: (w, _build_pattern(kw)) for kw, w in SENTIMENT_KEYWORDS["positif"].items()}
-_NEG_PATTERNS = {kw: (w, _build_pattern(kw)) for kw, w in SENTIMENT_KEYWORDS["negatif"].items()}
+_POS_PATTERNS = {
+    kw: (w, _build_pattern(kw))
+    for kw, w in SENTIMENT_KEYWORDS["positif"].items()
+}
+_NEG_PATTERNS = {
+    kw: (w, _build_pattern(kw))
+    for kw, w in SENTIMENT_KEYWORDS["negatif"].items()
+}
 
 
 def analyze_sentiment(article: dict) -> dict:
+    """Analisis sentimen artikel → dict dengan label + skor + hits."""
     text = " ".join(
         str(article.get(k, "") or "")
         for k in ("title", "summary", "content")
@@ -39,27 +50,21 @@ def analyze_sentiment(article: dict) -> dict:
     else:
         label = "netral"
 
-    return {
-        "label": label,
-        "positive_score": pos_score,
-        "negative_score": neg_score,
-        "positive_hits": pos_hits[:10],
-        "negative_hits": neg_hits[:10],
-    }
-def analyze_sentiment(article: dict) -> dict:
-    ...
-    # Tambahkan ini sebelum return:
+    # === v3: sentiment_score (positive - negative) ===
     sentiment_score = pos_score - neg_score
-    
+
     return {
         "label": label,
         "positive_score": pos_score,
         "negative_score": neg_score,
-        "sentiment_score": sentiment_score,  # ← BARU
+        "sentiment_score": sentiment_score,
         "positive_hits": pos_hits[:10],
         "negative_hits": neg_hits[:10],
     }
+
+
 def add_sentiment_to_articles(articles: list[dict]) -> list[dict]:
+    """Tambahkan sentiment ke setiap artikel (in-place)."""
     for a in articles:
         a["sentiment"] = analyze_sentiment(a)
     return articles
