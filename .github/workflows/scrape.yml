@@ -10,17 +10,17 @@ on:
   workflow_dispatch:
     inputs:
       fetch_detail:
-        description: 'Fetch halaman detail artikel (true/false)'
+        description: 'Fetch halaman detail artikel (true=lambat lengkap, false=cepat ringkas)'
         required: false
-        default: 'true'
+        default: 'false'        # ← default false untuk cepat
         type: choice
         options:
+          - 'false'             # ← default
           - 'true'
-          - 'false'
       max_pages:
-        description: 'Override max_pages per sumber (kosong = pakai config)'
+        description: 'Max halaman per sumber (kosong = pakai config, 2-3 = cepat)'
         required: false
-        default: ''
+        default: '2'            # ← default 2 halaman
         type: string
 
   # Auto-trigger saat kode scraping berubah
@@ -43,7 +43,6 @@ on:
       - 'requirements.txt'
       - '.github/workflows/scrape.yml'
 
-# Prevent duplicate concurrent runs
 concurrency:
   group: scrape-kuningan
   cancel-in-progress: false
@@ -54,7 +53,7 @@ permissions:
 jobs:
   scrape:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45       # ← turunkan dari 90 (cukup untuk 5-10 menit)
 
     steps:
       - name: Checkout repository
@@ -82,15 +81,14 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          FETCH_DETAIL_ENABLED: ${{ github.event.inputs.fetch_detail || 'true' }}
-          MAX_PAGES_OVERRIDE: ${{ github.event.inputs.max_pages || '' }}
+          # Default: fetch_detail=false, max_pages=2 (untuk kecepatan)
+          FETCH_DETAIL_ENABLED: ${{ github.event.inputs.fetch_detail || 'false' }}
+          MAX_PAGES_OVERRIDE: ${{ github.event.inputs.max_pages || '2' }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
           # Skip sumber pemerintah yang block IP luar Indonesia
-          # (Bappeda, Pemkab, PPID akan timeout dari US IP)
-          # DPRD Kuningan TETAP diproses (accessible dari CI)
           SKIP_GOV_SOURCES: 'true'
-          # Aktifkan mode headless di main.py (no color, exit code)
+          # Mode headless (no color, exit code)
           CI: 'true'
           TZ: Asia/Jakarta
         run: |
@@ -135,7 +133,8 @@ jobs:
           echo "| Run ID | \`${{ github.run_id }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Trigger | \`${{ github.event_name }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Branch | \`${{ github.ref_name }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Fetch detail | \`${{ github.event.inputs.fetch_detail || 'true' }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Fetch detail | \`${{ github.event.inputs.fetch_detail || 'false' }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Max pages | \`${{ github.event.inputs.max_pages || '2' }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Skip gov sources | \`true\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Entry point | \`main.py\` |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
