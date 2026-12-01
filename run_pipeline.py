@@ -13,6 +13,12 @@ Exit code:
   0 = sukses total
   1 = gagal fatal (env invalid)
   2 = sukses parsial (beberapa sumber gagal)
+
+Env vars:
+  - SKIP_GOV_SOURCES=true : skip sumber pemerintah yang block IP luar ID
+                            (untuk CI GitHub Actions)
+  - FETCH_DETAIL_ENABLED=true/false
+  - MAX_PAGES_OVERRIDE=N : override max_pages global
 """
 from __future__ import annotations
 
@@ -80,6 +86,44 @@ def _bool(v) -> bool:
 
 
 # =====================================================
+# Filter sumber pemerintah (untuk CI / GitHub Actions)
+# =====================================================
+def _filter_accessible_sources(sources: list[dict]) -> tuple[list[dict], int]:
+    """Skip sumber pemerintah yang block IP luar Indonesia.
+
+    Return: (sources_filtered, jumlah_skipped)
+
+    Detection: sumber dianggap "gov" jika:
+      - is_official_gov=True, ATAU
+      - URL mengandung 'kuningankab.go.id' atau '.go.id'
+
+    Ini untuk menghindari timeout 26 menit di GitHub Actions runner (US IP)
+    yang tidak bisa akses server pemerintah Kuningan.
+
+    Sumber pemerintah TETAP bisa di-scrape dari lokal (saat di Indonesia)
+    dengan tidak set env SKIP_GOV_SOURCES.
+    """
+    filtered: list[dict] = []
+    skipped = 0
+    for s in sources:
+        url = (s.get("url") or "").lower()
+        is_gov = (
+            s.get("is_official_gov", False)
+            or "kuningankab.go.id" in url
+            or ".go.id" in url
+        )
+        if is_gov:
+            log.info(
+                "⏭️  SKIP %s (gov host, block IP luar ID)",
+                s.get("name", "?"),
+            )
+            skipped += 1
+            continue
+        filtered.append(s)
+    return filtered, skipped
+
+
+# =====================================================
 # Supabase run logger
 # =====================================================
 def _log_run_to_supabase(payload: dict):
@@ -117,12 +161,27 @@ def run_pipeline(args) -> int:
     if args.sources in ("all", "media"):
         sources += MEDIA_SOURCES
 
+    log.info("📡 Sumber sebelum filter: %d", len(sources))
+
+    # === Filter sumber pemerintah jika di CI ===
+    skip_gov = _bool(os.getenv("SKIP_GOV_SOURCES", "false"))
+    if skip_gov:
+        log.info("⏭️  SKIP_GOV_SOURCES=true → skip sumber pemerintah")
+        sources, skipped = _filter_accessible_sources(sources)
+        log.info(
+            "📡 Sumber setelah filter: %d (skip %d gov source)",
+            len(sources), skipped,
+        )
+        if not sources:
+            log.error("❌ Tidak ada sumber setelah filter — abort")
+            return 1
+    else:
+        log.info("📡 Sumber diproses: %d (semua)", len(sources))
+
     # Override max_pages jika diminta
     if args.max_pages > 0:
         for s in sources:
             s["max_pages"] = min(s.get("max_pages", 10), args.max_pages)
-
-    log.info("📡 Sumber diproses: %d", len(sources))
 
     # === Proses tiap sumber ===
     results_summary = []
@@ -207,6 +266,7 @@ def run_pipeline(args) -> int:
         "elapsed_seconds": round(elapsed, 1),
         "dry_run": args.dry_run,
         "fetch_detail": fetch_detail,
+        "skip_gov_sources": skip_gov,
         "sources_total": len(sources),
         "sources_ok": sources_ok,
         "sources_partial": sources_partial,
@@ -248,8 +308,13 @@ def run_pipeline(args) -> int:
             "metadata": {"results": results_summary},
         })
 
-    # Exit code
-    if sources_failed == len(sources) and len(sources) > 0:
+    # === Exit code logic (diperbaiki) ===
+    # Jika skip_gov_sources=true dan semua sumber accessible sukses,
+    # kita return 0 (success) meskipun ada sumber gov yang di-skip
+    total_processed = len(sources)
+    if total_processed == 0:
+        return 1
+    if sources_failed == total_processed:
         return 1
     if sources_failed > 0:
         return 2
