@@ -1118,8 +1118,11 @@ def query_article_by_url(url: str) -> dict | None:
 def seed_members() -> dict:
     """Seed/upsert data anggota DPRD & ASN ke `dprd_members` (bigint).
 
-    PENTING: `article_members.member_id` FK ke `dprd_members.id` (bigint),
-    BUKAN `members.id` (uuid). Jadi seed ke `dprd_members`.
+    Schema-aware + FK lookup:
+    - `komisi` (text) → `commission_id` (bigint) via `dprd_commissions.code`
+    - `fraksi` (text) → `faction_id` (bigint) via `dprd_factions.short_name`
+    - `partai` → kolom `partai` (kalau ada) atau skip
+    - `aliases` → jsonb
     """
     from members_master import MEMBERS_MASTER
 
@@ -1131,35 +1134,103 @@ def seed_members() -> dict:
     upserted = 0
     errors = 0
 
-    # Schema-aware: cek kolom dprd_members
+    # === Schema-aware: cek kolom dprd_members ===
     dm_cols = _table_columns("dprd_members")
-    has_gelar = not dm_cols or "gelar" in dm_cols
-    has_aliases = not dm_cols or "aliases" in dm_cols
-    has_pimpinan = not dm_cols or "is_pimpinan" in dm_cols
-    has_active = not dm_cols or "is_active" in dm_cols
+    logger.info(
+        f"[SEED-MEMBERS] kolom dprd_members: "
+        f"{sorted(dm_cols) if dm_cols else 'unknown (kosong)'}"
+    )
+
+    # === Load master cache untuk lookup FK ===
+    cache = _load_master_cache()
+    comm_by_code = cache.get("commissions", {})  # {'KOMISI_1': 1, ...}
+    fact_by_name = cache.get("factions", {})     # {'Fraksi PDI Perjuangan': 1, ...}
+
+    # Kalau cache kosong, load ulang
+    if not comm_by_code or not fact_by_name:
+        cache = _load_master_cache(force=True)
+        comm_by_code = cache.get("commissions", {})
+        fact_by_name = cache.get("factions", {})
+
+    logger.info(
+        f"[SEED-MEMBERS] cache: {len(comm_by_code)} commissions, "
+        f"{len(fact_by_name)} factions"
+    )
 
     for member in MEMBERS_MASTER:
         try:
-            payload = {
-                "full_name": member["full_name"],
-                "jabatan": member.get("jabatan") or "",
-                "komisi": member.get("komisi"),
-                "fraksi": member.get("fraksi") or "",
-                "partai": member.get("partai"),
-            }
-            if has_gelar:
-                payload["gelar"] = member.get("gelar") or ""
-            if has_aliases:
-                payload["aliases"] = member.get("aliases", [])
-            if has_pimpinan:
-                payload["is_pimpinan"] = member.get("is_pimpinan", False)
-            if has_active:
-                payload["is_active"] = member.get("is_active", True)
+            payload = {}
 
+            # === Kolom text langsung ===
+            if "full_name" in dm_cols or not dm_cols:
+                payload["full_name"] = member["full_name"]
+
+            if ("gelar" in dm_cols or not dm_cols) and member.get("gelar"):
+                payload["gelar"] = member.get("gelar") or ""
+
+            if ("jabatan" in dm_cols or not dm_cols) and member.get("jabatan"):
+                payload["jabatan"] = member.get("jabatan") or ""
+
+            if "leadership_role" in dm_cols and member.get("jabatan"):
+                # leadership_role biasanya "Ketua", "Wakil Ketua", dll.
+                # Ambil dari jabatan kalau ada
+                jab = (member.get("jabatan") or "").lower()
+                if "ketua dprd" in jab and "wakil" not in jab:
+                    payload["leadership_role"] = "Ketua"
+                elif "wakil ketua" in jab:
+                    payload["leadership_role"] = "Wakil Ketua"
+                elif member.get("is_pimpinan"):
+                    payload["leadership_role"] = "Pimpinan"
+
+            if "aliases" in dm_cols or not dm_cols:
+                payload["aliases"] = member.get("aliases", [])
+
+            if "is_pimpinan" in dm_cols or not dm_cols:
+                payload["is_pimpinan"] = bool(member.get("is_pimpinan", False))
+
+            if "is_active" in dm_cols or not dm_cols:
+                payload["is_active"] = bool(member.get("is_active", True))
+
+            # === FK lookup: komisi → commission_id ===
+            if "commission_id" in dm_cols:
+                komisi = member.get("komisi")
+                if komisi and komisi in comm_by_code:
+                    payload["commission_id"] = comm_by_code[komisi]
+                else:
+                    payload["commission_id"] = None
+
+            # === FK lookup: fraksi → faction_id ===
+            if "faction_id" in dm_cols:
+                fraksi = member.get("fraksi")
+                if fraksi:
+                    # Coba exact match dulu
+                    fid = fact_by_name.get(fraksi)
+                    # Fallback: cari yang mengandung kata kunci
+                    if not fid:
+                        for fname, fid_val in fact_by_name.items():
+                            if fraksi.lower() in fname.lower() or fname.lower() in fraksi.lower():
+                                fid = fid_val
+                                break
+                    payload["faction_id"] = fid
+                else:
+                    payload["faction_id"] = None
+
+            # === partai (kalau kolom ada) ===
+            if "partai" in dm_cols:
+                payload["partai"] = member.get("partai")
+
+            # === Validasi: minimal ada full_name ===
+            if not payload.get("full_name"):
+                logger.warning(f"[SEED-MEMBERS] skip tanpa full_name: {member}")
+                errors += 1
+                continue
+
+            # Upsert
             sb.table("dprd_members").upsert(
                 payload, on_conflict="full_name"
             ).execute()
             upserted += 1
+
         except Exception as exc:
             logger.error(f"Seed member gagal {member['full_name']}: {exc}")
             errors += 1
@@ -1174,7 +1245,6 @@ def seed_members() -> dict:
         "upserted": upserted,
         "errors": errors,
     }
-
 
 def get_all_members() -> list[dict]:
     """Ambil semua anggota dari `dprd_members` (fallback ke MEMBERS_MASTER)."""
