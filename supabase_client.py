@@ -1118,11 +1118,8 @@ def query_article_by_url(url: str) -> dict | None:
 def seed_members() -> dict:
     """Seed/upsert data anggota DPRD & ASN ke `dprd_members` (bigint).
 
-    Schema-aware + FK lookup:
-    - `komisi` (text) → `commission_id` (bigint) via `dprd_commissions.code`
-    - `fraksi` (text) → `faction_id` (bigint) via `dprd_factions.short_name`
-    - `partai` → kolom `partai` (kalau ada) atau skip
-    - `aliases` → jsonb
+    Schema-aware + FK lookup + fallback manual (jika upsert gagal karena
+    unique constraint belum ada).
     """
     from members_master import MEMBERS_MASTER
 
@@ -1143,10 +1140,9 @@ def seed_members() -> dict:
 
     # === Load master cache untuk lookup FK ===
     cache = _load_master_cache()
-    comm_by_code = cache.get("commissions", {})  # {'KOMISI_1': 1, ...}
-    fact_by_name = cache.get("factions", {})     # {'Fraksi PDI Perjuangan': 1, ...}
+    comm_by_code = cache.get("commissions", {})
+    fact_by_name = cache.get("factions", {})
 
-    # Kalau cache kosong, load ulang
     if not comm_by_code or not fact_by_name:
         cache = _load_master_cache(force=True)
         comm_by_code = cache.get("commissions", {})
@@ -1156,6 +1152,32 @@ def seed_members() -> dict:
         f"[SEED-MEMBERS] cache: {len(comm_by_code)} commissions, "
         f"{len(fact_by_name)} factions"
     )
+
+    # === Cek apakah unique constraint full_name ada ===
+    # (kalau tidak ada, upsert akan gagal 42P10 — fallback manual)
+    has_unique_full_name = True
+    try:
+        # Coba upsert dengan dummy payload minimal (rollback via delete)
+        test_payload = {
+            "full_name": "__seed_members_test__",
+            "is_active": False,
+        }
+        sb.table("dprd_members").upsert(
+            test_payload, on_conflict="full_name"
+        ).execute()
+        # Kalau berhasil, hapus dummy
+        sb.table("dprd_members").delete().eq(
+            "full_name", "__seed_members_test__"
+        ).execute()
+    except Exception as exc:
+        if "42P10" in str(exc) or "no unique" in str(exc).lower():
+            has_unique_full_name = False
+            logger.warning(
+                "[SEED-MEMBERS] unique constraint 'full_name' TIDAK ADA. "
+                "Akan pakai fallback manual (SELECT + INSERT/UPDATE)."
+            )
+        else:
+            logger.warning(f"[SEED-MEMBERS] test upsert gagal: {exc}")
 
     for member in MEMBERS_MASTER:
         try:
@@ -1172,8 +1194,6 @@ def seed_members() -> dict:
                 payload["jabatan"] = member.get("jabatan") or ""
 
             if "leadership_role" in dm_cols and member.get("jabatan"):
-                # leadership_role biasanya "Ketua", "Wakil Ketua", dll.
-                # Ambil dari jabatan kalau ada
                 jab = (member.get("jabatan") or "").lower()
                 if "ketua dprd" in jab and "wakil" not in jab:
                     payload["leadership_role"] = "Ketua"
@@ -1203,9 +1223,7 @@ def seed_members() -> dict:
             if "faction_id" in dm_cols:
                 fraksi = member.get("fraksi")
                 if fraksi:
-                    # Coba exact match dulu
                     fid = fact_by_name.get(fraksi)
-                    # Fallback: cari yang mengandung kata kunci
                     if not fid:
                         for fname, fid_val in fact_by_name.items():
                             if fraksi.lower() in fname.lower() or fname.lower() in fraksi.lower():
@@ -1219,17 +1237,35 @@ def seed_members() -> dict:
             if "partai" in dm_cols:
                 payload["partai"] = member.get("partai")
 
-            # === Validasi: minimal ada full_name ===
+            # === Validasi ===
             if not payload.get("full_name"):
                 logger.warning(f"[SEED-MEMBERS] skip tanpa full_name: {member}")
                 errors += 1
                 continue
 
-            # Upsert
-            sb.table("dprd_members").upsert(
-                payload, on_conflict="full_name"
-            ).execute()
-            upserted += 1
+            # === Upsert / fallback ===
+            if has_unique_full_name:
+                # Jalur cepat: upsert
+                sb.table("dprd_members").upsert(
+                    payload, on_conflict="full_name"
+                ).execute()
+                upserted += 1
+            else:
+                # Fallback: SELECT + INSERT/UPDATE
+                existing = (
+                    sb.table("dprd_members")
+                    .select("id")
+                    .eq("full_name", member["full_name"])
+                    .limit(1)
+                    .execute()
+                )
+                if existing.data:
+                    sb.table("dprd_members").update(payload).eq(
+                        "full_name", member["full_name"]
+                    ).execute()
+                else:
+                    sb.table("dprd_members").insert(payload).execute()
+                upserted += 1
 
         except Exception as exc:
             logger.error(f"Seed member gagal {member['full_name']}: {exc}")
