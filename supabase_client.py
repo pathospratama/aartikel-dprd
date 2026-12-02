@@ -1,21 +1,25 @@
-"""Supabase wrapper — versi OPTIMIZED v2.4 (sentiment-aware).
+"""Supabase wrapper — versi OPTIMIZED v2.5 (dprd_members-aware).
 
-Perbaikan v2.4 (di atas v2.3):
-- ADD: `save_articles_batch()` sekarang mapping `sentiment` + `sentiment_score`
-       ke kolom `articles` (kalau kolom ada di tabel — schema-aware)
+Perbaikan v2.5 (di atas v2.4):
+- FIX KRITIS: semua query member pakai `dprd_members` (bigint), BUKAN
+  `members` (uuid). `article_members.member_id` FK ke `dprd_members.id`.
+  * `seed_members()` → upsert ke `dprd_members`
+  * `save_article_members()` → lookup `full_name` di `dprd_members`
+  * `_find_member_ids()` → return `list[int]`, query `dprd_members`
+  * `get_all_members()` / `get_member_by_name()` → `dprd_members`
+  * `query_members_mention_stats()` → `dprd_members`
+  * `diagnose_member_schema()` → expected `dprd_members`
+
+Perbaikan v2.4 (dipertahankan):
+- ADD: `save_articles_batch()` mapping `sentiment` + `sentiment_score`
 - ADD: `save_article()` (single) juga mapping sentiment
-- KEEP: seluruh API v2.3 backward-compatible
 
 Perbaikan v2.3 (dipertahankan):
-- FIX: `save_articles_batch()` schema-aware — payload disesuaikan
-       dengan kolom `articles` (`canonical_url`, `url_hash`,
-       `content_clean`, `excerpt`, `thumbnail_url`, `published_at`,
-       `source_id`)
-- FIX: upsert `media_sources` pakai `_get_or_create_source()` (domain-based)
-- FIX: `_upsert_relations()` resolve `category_slug` → `category_id`
-- FIX: `_hash_link()` → SHA256 (alias `_url_hash()`)
-- ADD: `_detect_clusters()` — deteksi klaster headline mirip dalam 48 jam
-- ADD: `_resolve_member_id()` — helper sebelum insert article_members
+- FIX: `save_articles_batch()` schema-aware
+- FIX: upsert `media_sources` pakai `_get_or_create_source()`
+- FIX: `_upsert_relations()` resolve slug/code → id
+- FIX: `_hash_link()` → SHA256
+- ADD: `_detect_clusters()`
 """
 from __future__ import annotations
 
@@ -1109,9 +1113,14 @@ def query_article_by_url(url: str) -> dict | None:
 
 
 # =====================================================
-# FITUR: MEMBERS
+# FITUR: MEMBERS (v2.5 — pakai dprd_members, bigint)
 # =====================================================
 def seed_members() -> dict:
+    """Seed/upsert data anggota DPRD & ASN ke `dprd_members` (bigint).
+
+    PENTING: `article_members.member_id` FK ke `dprd_members.id` (bigint),
+    BUKAN `members.id` (uuid). Jadi seed ke `dprd_members`.
+    """
     from members_master import MEMBERS_MASTER
 
     if not _ENABLED:
@@ -1122,20 +1131,32 @@ def seed_members() -> dict:
     upserted = 0
     errors = 0
 
+    # Schema-aware: cek kolom dprd_members
+    dm_cols = _table_columns("dprd_members")
+    has_gelar = not dm_cols or "gelar" in dm_cols
+    has_aliases = not dm_cols or "aliases" in dm_cols
+    has_pimpinan = not dm_cols or "is_pimpinan" in dm_cols
+    has_active = not dm_cols or "is_active" in dm_cols
+
     for member in MEMBERS_MASTER:
         try:
             payload = {
                 "full_name": member["full_name"],
-                "gelar": member.get("gelar") or "",
                 "jabatan": member.get("jabatan") or "",
                 "komisi": member.get("komisi"),
                 "fraksi": member.get("fraksi") or "",
                 "partai": member.get("partai"),
-                "aliases": member.get("aliases", []),
-                "is_pimpinan": member.get("is_pimpinan", False),
-                "is_active": member.get("is_active", True),
             }
-            sb.table("members").upsert(
+            if has_gelar:
+                payload["gelar"] = member.get("gelar") or ""
+            if has_aliases:
+                payload["aliases"] = member.get("aliases", [])
+            if has_pimpinan:
+                payload["is_pimpinan"] = member.get("is_pimpinan", False)
+            if has_active:
+                payload["is_active"] = member.get("is_active", True)
+
+            sb.table("dprd_members").upsert(
                 payload, on_conflict="full_name"
             ).execute()
             upserted += 1
@@ -1144,8 +1165,8 @@ def seed_members() -> dict:
             errors += 1
 
     logger.info(
-        f"Seed members: {upserted}/{len(MEMBERS_MASTER)} upserted, "
-        f"{errors} errors"
+        f"Seed members ke dprd_members: {upserted}/{len(MEMBERS_MASTER)} "
+        f"upserted, {errors} errors"
     )
     return {
         "enabled": True,
@@ -1156,13 +1177,14 @@ def seed_members() -> dict:
 
 
 def get_all_members() -> list[dict]:
+    """Ambil semua anggota dari `dprd_members` (fallback ke MEMBERS_MASTER)."""
     if not _ENABLED:
         from members_master import MEMBERS_MASTER
         return MEMBERS_MASTER
     try:
         sb = get_client()
         res = (
-            sb.table("members")
+            sb.table("dprd_members")
             .select("*")
             .eq("is_active", True)
             .order("full_name")
@@ -1176,13 +1198,14 @@ def get_all_members() -> list[dict]:
 
 
 def get_member_by_name(name: str) -> dict | None:
+    """Cari anggota berdasarkan nama parsial (dprd_members dulu, fallback lokal)."""
     if not name:
         return None
     try:
         if _ENABLED:
             sb = get_client()
             res = (
-                sb.table("members")
+                sb.table("dprd_members")
                 .select("*")
                 .ilike("full_name", f"%{name}%")
                 .eq("is_active", True)
@@ -1201,14 +1224,18 @@ def get_member_by_name(name: str) -> dict | None:
         return None
 
 
-def _find_member_ids(member_name: str) -> list[str]:
+def _find_member_ids(member_name: str) -> list[int]:
+    """Cari member ID (bigint) berdasarkan nama atau alias (case-insensitive).
+
+    v2.5: pakai `dprd_members` (bigint), BUKAN `members` (uuid).
+    """
     sb = get_client()
     name_clean = member_name.strip()
     name_lower = name_clean.lower()
 
     try:
         r = (
-            sb.table("members")
+            sb.table("dprd_members")
             .select("id")
             .ilike("full_name", name_clean)
             .execute()
@@ -1221,7 +1248,7 @@ def _find_member_ids(member_name: str) -> list[str]:
 
     try:
         r = (
-            sb.table("members")
+            sb.table("dprd_members")
             .select("id,aliases")
             .filter("aliases", "cs", f'{{"{name_clean}"}}')
             .execute()
@@ -1233,7 +1260,7 @@ def _find_member_ids(member_name: str) -> list[str]:
         pass
 
     try:
-        r = sb.table("members").select("id,full_name,aliases").execute()
+        r = sb.table("dprd_members").select("id,full_name,aliases").execute()
         for row in (r.data or []):
             if name_lower in (row.get("full_name") or "").lower():
                 return [row["id"]]
@@ -1250,6 +1277,10 @@ def _find_member_ids(member_name: str) -> list[str]:
 def save_article_members(
     article_id: str, members_found: list[dict]
 ) -> int:
+    """Simpan relasi artikel → anggota (schema-aware).
+
+    v2.5: lookup `full_name` di `dprd_members` (bigint), BUKAN `members` (uuid).
+    """
     if not _ENABLED or not article_id or not members_found:
         return 0
 
@@ -1271,8 +1302,9 @@ def save_article_members(
                 full_name = m.get("full_name")
                 if not full_name:
                     continue
+                # v2.5: lookup di dprd_members
                 res = (
-                    sb.table("members")
+                    sb.table("dprd_members")
                     .select("id")
                     .eq("full_name", full_name)
                     .limit(1)
@@ -1280,7 +1312,7 @@ def save_article_members(
                 )
                 if not res.data:
                     logger.debug(
-                        f"[MEM-SKIP] member belum ada di DB: {full_name}"
+                        f"[MEM-SKIP] member belum ada di dprd_members: {full_name}"
                     )
                     continue
                 member_id = res.data[0]["id"]
@@ -1456,6 +1488,7 @@ def query_member_stats(member_name: str) -> dict:
 
 
 def query_members_mention_stats(limit: int = 20) -> list[dict]:
+    """Statistik berapa kali tiap anggota disebut (pakai dprd_members)."""
     if not _ENABLED:
         return []
 
@@ -1469,7 +1502,7 @@ def query_members_mention_stats(limit: int = 20) -> list[dict]:
             return []
 
         member_res = (
-            sb.table("members")
+            sb.table("dprd_members")
             .select("id, full_name, jabatan, komisi, fraksi, partai")
             .in_("id", list(counts.keys()))
             .execute()
@@ -1492,12 +1525,13 @@ def query_members_mention_stats(limit: int = 20) -> list[dict]:
 # DIAGNOSTIC
 # =====================================================
 def diagnose_member_schema() -> dict:
+    """Diagnosa tabel `dprd_members` & `article_members`."""
     sb = get_client()
     expected = {
-        "members": [
+        "dprd_members": [
             "id", "full_name", "gelar", "jabatan",
             "komisi", "fraksi", "aliases", "is_pimpinan",
-            "is_active", "created_at", "updated_at",
+            "is_active",
         ],
         "article_members": [
             "id", "article_id", "member_id",
