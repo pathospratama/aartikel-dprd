@@ -147,10 +147,9 @@ def _article_meta(a: dict) -> Text:
     m = Text()
     m.append("📅 ", style="yellow")
     m.append(str(a.get("date") or "n/a"), style="yellow")
+
     m.append("   🏷️ ", style="magenta")
     cats = a.get("category") or []
-
-    # Tambahkan kategori baru (6 domain)
     new_cats = [
         c.get("slug", "") for c in (a.get("categories") or [])
         if isinstance(c, dict)
@@ -172,6 +171,19 @@ def _article_meta(a: dict) -> Text:
     m.append(f"   ⭐ {score}", style="green")
     if status:
         m.append(f" [{status}]", style=status_color)
+
+    # === TAMBAHAN v3: indikator anggota ===
+    members = a.get("members") or []
+    if members:
+        names = [
+            mm.get("full_name", "?")
+            for mm in members if isinstance(mm, dict)
+        ]
+        preview = ", ".join(names[:2])
+        if len(names) > 2:
+            preview += f" +{len(names) - 2}"
+        m.append(f"   👥 {preview}", style="bold magenta")
+
     return m
 
 
@@ -185,10 +197,12 @@ def print_article_premium(a: dict, idx: int):
 
     meta = _article_meta(a)
     summary = Text((a.get("summary") or "").strip(), style="dim")
-    link = Text(a["link"], style="blue underline")
+    link_url = a.get("link") or a.get("canonical_url") or ""
+    link = Text(link_url, style="blue underline")
 
     right = Group(title, "", meta, "", summary, "", link)
-    body = Columns([image_block, right], expand=True, padding=(0, 2)) if image_block else right
+    body = Columns([image_block, right], expand=True, padding=(0, 2)) \
+        if image_block else right
 
     status = a.get("curation_status", "PENDING_REVIEW")
     border = {
@@ -218,10 +232,12 @@ def print_article_premium(a: dict, idx: int):
             )
         )
 
-    # Info kategori & mapping baru
+    # === Kategori domain ===
     cats = a.get("categories") or []
     if cats:
-        cat_table = Table(show_header=True, header_style="bold cyan", expand=True)
+        cat_table = Table(
+            show_header=True, header_style="bold cyan", expand=True,
+        )
         cat_table.add_column("Kategori", style="cyan")
         cat_table.add_column("Skor", justify="right")
         cat_table.add_column("Utama", justify="center")
@@ -232,9 +248,41 @@ def print_article_premium(a: dict, idx: int):
                     str(c.get("score", 0)),
                     "✅" if c.get("is_primary") else "",
                 )
-        console.print(Panel(cat_table, title="🏷️ Kategori Domain", border_style="cyan"))
+        console.print(Panel(
+            cat_table, title="🏷️ Kategori Domain", border_style="cyan",
+        ))
 
-    # Mapping Komisi/Fraksi/Dapil
+    # === TAMBAHAN v3: Panel Anggota DPRD Disebut ===
+    members = a.get("members") or []
+    if members:
+        mem_table = Table(
+            show_header=True, header_style="bold magenta", expand=True,
+        )
+        mem_table.add_column("#", width=3, justify="right")
+        mem_table.add_column("Nama", style="bold magenta", overflow="fold")
+        mem_table.add_column("Jabatan", style="cyan", overflow="fold")
+        mem_table.add_column("Fraksi", style="blue", width=10)
+        mem_table.add_column("Partai", style="yellow", width=10)
+        mem_table.add_column("Alias", style="green", overflow="fold")
+
+        for j, mem in enumerate(members, 1):
+            if not isinstance(mem, dict):
+                continue
+            mem_table.add_row(
+                str(j),
+                mem.get("full_name") or mem.get("name") or "?",
+                mem.get("jabatan") or "-",
+                mem.get("fraksi") or "-",
+                mem.get("partai") or "-",
+                mem.get("matched_alias") or "-",
+            )
+        console.print(Panel(
+            mem_table,
+            title=f"👥 Anggota DPRD Disebut ({len(members)})",
+            border_style="magenta",
+        ))
+
+    # === Mapping Komisi/Fraksi/Dapil ===
     mapping_lines = []
     if a.get("commissions"):
         codes = [c.get("code") for c in a["commissions"] if isinstance(c, dict)]
@@ -255,18 +303,21 @@ def print_article_premium(a: dict, idx: int):
             title="🗂️ Pemetaan Dimensi", border_style="blue",
         ))
 
-    # Galeri gambar
+    # === Galeri gambar ===
     images = a.get("images") or []
     if images:
-        gallery = Table(show_header=True, header_style="bold magenta", expand=True)
+        gallery = Table(
+            show_header=True, header_style="bold magenta", expand=True,
+        )
         gallery.add_column("#", justify="right", width=3)
         gallery.add_column("Gambar", overflow="fold")
         for j, u in enumerate(images, 1):
             gallery.add_row(str(j), Text(u, style="blue underline"))
-        console.print(Panel(gallery, title="🖼️  Galeri Gambar", border_style="magenta"))
+        console.print(Panel(
+            gallery, title="🖼️  Galeri Gambar", border_style="magenta",
+        ))
 
     console.print(Rule(style="dim"))
-
 
 # =====================================================
 # Stats panel (dipertahankan + tambahan kategori/komisi)

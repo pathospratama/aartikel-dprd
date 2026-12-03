@@ -47,6 +47,8 @@ EXCLUDE_DIRS = {
     ".turbo",
     ".cache",
     "captures",
+    "logs",
+    "manual_html",
 }
 
 # =====================================================

@@ -1331,118 +1331,254 @@ def get_member_by_name(name: str) -> dict | None:
 
 
 def _find_member_ids(member_name: str) -> list[int]:
-    """Cari member ID (bigint) berdasarkan nama atau alias (case-insensitive).
+    """Cari member ID (bigint) dari `dprd_members` — bertingkat.
 
-    v2.5: pakai `dprd_members` (bigint), BUKAN `members` (uuid).
+    Urutan lookup:
+    1. Exact match full_name
+    2. ilike (contains)
+    3. Aliases array
+    4. Fuzzy (substring)
     """
+    if not member_name or not member_name.strip():
+        return []
+
     sb = get_client()
     name_clean = member_name.strip()
-    name_lower = name_clean.lower()
 
+    # === 1. Exact match ===
     try:
         r = (
             sb.table("dprd_members")
             .select("id")
-            .ilike("full_name", name_clean)
+            .eq("full_name", name_clean)
+            .eq("is_active", True)
             .execute()
         )
-        ids = [row["id"] for row in (r.data or [])]
+        ids = [row["id"] for row in (r.data or []) if isinstance(row.get("id"), int)]
         if ids:
             return ids
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("[FIND-MEM-EXACT] %s", exc)
 
+    # === 2. ilike (case-insensitive contains) ===
     try:
         r = (
             sb.table("dprd_members")
-            .select("id,aliases")
-            .filter("aliases", "cs", f'{{"{name_clean}"}}')
+            .select("id")
+            .ilike("full_name", f"%{name_clean}%")
+            .eq("is_active", True)
             .execute()
         )
-        ids = [row["id"] for row in (r.data or [])]
+        ids = [row["id"] for row in (r.data or []) if isinstance(row.get("id"), int)]
         if ids:
             return ids
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("[FIND-MEM-ILIKE] %s", exc)
 
+    # === 3. Aliases array ===
     try:
-        r = sb.table("dprd_members").select("id,full_name,aliases").execute()
+        r = (
+            sb.table("dprd_members")
+            .select("id, full_name, aliases")
+            .eq("is_active", True)
+            .execute()
+        )
+        name_lower = name_clean.lower()
+        ids = []
         for row in (r.data or []):
-            if name_lower in (row.get("full_name") or "").lower():
-                return [row["id"]]
+            mid = row.get("id")
+            if not isinstance(mid, int):
+                continue
+            row_name = (row.get("full_name") or "").lower()
+            if name_lower in row_name or row_name in name_lower:
+                ids.append(mid)
+                continue
             aliases = row.get("aliases") or []
             if isinstance(aliases, list):
-                if any(name_lower in str(a).lower() for a in aliases if a):
-                    return [row["id"]]
-    except Exception:
-        pass
+                for alias in aliases:
+                    if alias and name_lower in str(alias).lower():
+                        ids.append(mid)
+                        break
+        if ids:
+            return ids
+    except Exception as exc:
+        logger.debug("[FIND-MEM-ALIAS] %s", exc)
 
     return []
-
 
 def save_article_members(
     article_id: str, members_found: list[dict]
 ) -> int:
-    """Simpan relasi artikel → anggota (schema-aware).
+    """Simpan relasi artikel → anggota (v2.8 — TYPE-SAFE + ALIAS-AWARE).
 
-    v2.5: lookup `full_name` di `dprd_members` (bigint), BUKAN `members` (uuid).
+    FIX KRITIS:
+    - article_id: UUID string (articles.id)
+    - member_id: BIGINT int (dprd_members.id)
+    - Lookup bertingkat: exact → ilike → alias → fuzzy
+    - Validasi tipe eksplisit sebelum INSERT
+    - Upsert dengan on_conflict (article_id, member_id)
     """
-    if not _ENABLED or not article_id or not members_found:
+    if not _ENABLED:
+        logger.warning("[MEM-FK] Supabase tidak enabled")
+        return 0
+    if not article_id:
+        logger.warning("[MEM-FK] article_id kosong")
+        return 0
+    if not members_found:
+        logger.debug("[MEM-FK] members_found kosong")
+        return 0
+
+    article_id_str = str(article_id).strip()
+    if not article_id_str:
+        logger.warning("[MEM-FK] article_id invalid")
         return 0
 
     sb = get_client()
     am_cols = _table_columns("article_members")
     optional_cols = (
-        "matched_alias",
-        "match_confidence",
-        "match_method",
-        "context_snippet",
+        "matched_alias", "match_confidence",
+        "match_method", "context_snippet",
     )
     usable_cols = [c for c in optional_cols if c in am_cols]
 
     saved = 0
+    skipped = 0
+    errors = 0
+
     for m in members_found:
+        if not isinstance(m, dict):
+            continue
+
+        full_name = (m.get("full_name") or m.get("name") or "").strip()
+        if not full_name:
+            logger.warning("[MEM-FK] skip: tidak ada full_name")
+            skipped += 1
+            continue
+
         try:
-            member_id = m.get("member_id")
-            if not member_id:
-                full_name = m.get("full_name")
-                if not full_name:
-                    continue
-                # v2.5: lookup di dprd_members
+            # === STEP 1: Lookup exact match di dprd_members ===
+            member_row = None
+            res = (
+                sb.table("dprd_members")
+                .select("id, full_name")
+                .eq("full_name", full_name)
+                .eq("is_active", True)
+                .limit(1)
+                .execute()
+            )
+            if res.data:
+                member_row = res.data[0]
+
+            # === STEP 2: Fallback ilike (case-insensitive) ===
+            if not member_row:
                 res = (
                     sb.table("dprd_members")
-                    .select("id")
-                    .eq("full_name", full_name)
+                    .select("id, full_name")
+                    .ilike("full_name", f"%{full_name}%")
+                    .eq("is_active", True)
                     .limit(1)
                     .execute()
                 )
-                if not res.data:
-                    logger.debug(
-                        f"[MEM-SKIP] member belum ada di dprd_members: {full_name}"
+                if res.data:
+                    member_row = res.data[0]
+                    logger.info(
+                        "[MEM-FK-ILIKE] '%s' matched '%s'",
+                        full_name, member_row["full_name"],
                     )
-                    continue
-                member_id = res.data[0]["id"]
 
+            # === STEP 3: Fallback via aliases array ===
+            if not member_row:
+                try:
+                    res = (
+                        sb.table("dprd_members")
+                        .select("id, full_name, aliases")
+                        .eq("is_active", True)
+                        .execute()
+                    )
+                    name_lower = full_name.lower()
+                    for row in (res.data or []):
+                        row_name = (row.get("full_name") or "").lower()
+                        if name_lower in row_name or row_name in name_lower:
+                            member_row = row
+                            break
+                        aliases = row.get("aliases") or []
+                        if isinstance(aliases, list):
+                            for alias in aliases:
+                                if (
+                                    alias
+                                    and name_lower in str(alias).lower()
+                                ):
+                                    member_row = row
+                                    break
+                        if member_row:
+                            break
+                except Exception as exc:
+                    logger.debug("[MEM-FK-ALIAS] %s", exc)
+
+            if not member_row:
+                logger.warning(
+                    "[MEM-FK-SKIP] '%s' belum ada di dprd_members",
+                    full_name,
+                )
+                skipped += 1
+                continue
+
+            member_id = member_row["id"]
+
+            # === STEP 4: VALIDASI TIPE — member_id HARUS int ===
+            if not isinstance(member_id, int):
+                # Kalau dari DB masih string (kasus tabel salah schema)
+                try:
+                    member_id = int(member_id)
+                except (ValueError, TypeError):
+                    logger.error(
+                        "[MEM-FK-TYPE] member_id '%r' (type=%s) "
+                        "tidak bisa di-cast ke int — SKIP",
+                        member_id, type(member_id).__name__,
+                    )
+                    errors += 1
+                    continue
+
+            # === STEP 5: Build row ===
             row = {
-                "article_id": article_id,
-                "member_id": member_id,
+                "article_id": article_id_str,   # UUID string
+                "member_id": member_id,         # BIGINT int
             }
             for col in usable_cols:
                 if col in m:
-                    row[col] = m[col]
+                    val = m[col]
+                    # Validasi match_confidence numeric
+                    if col == "match_confidence" and val is not None:
+                        try:
+                            val = float(val)
+                        except (ValueError, TypeError):
+                            val = None
+                    row[col] = val
 
+            # === STEP 6: Upsert ===
             sb.table("article_members").upsert(
                 row, on_conflict="article_id,member_id"
             ).execute()
             saved += 1
+            logger.info(
+                "[MEM-FK] %s → '%s' (id=%s) OK",
+                article_id_str[:8], full_name, member_id,
+            )
+
         except Exception as exc:
-            logger.debug(
-                f"[MEM-FK-SKIP] {m.get('full_name', '?')}: {exc}"
+            errors += 1
+            logger.warning(
+                "[MEM-FK-ERR] '%s' (article=%s): %s",
+                full_name, article_id_str[:8], exc,
             )
             continue
 
+    if skipped or errors:
+        logger.info(
+            "[MEM-FK-SUMMARY] article=%s | saved=%d skipped=%d errors=%d",
+            article_id_str[:8], saved, skipped, errors,
+        )
     return saved
-
 
 def query_articles_by_member(
     member_name: str,
@@ -1450,6 +1586,7 @@ def query_articles_by_member(
     include_relations: bool = True,
     include_discarded: bool = False,
 ) -> list[dict]:
+    """Query artikel yang menyebut anggota — FULL enriched (categories, members)."""
     sb = get_client()
 
     member_ids = _find_member_ids(member_name)
@@ -1457,6 +1594,7 @@ def query_articles_by_member(
         logger.warning(f"Member tidak ditemukan: {member_name}")
         return []
 
+    # Ambil relasi
     am_cols = _table_columns("article_members")
     select_parts = ["article_id", "member_id"]
     for col in (
@@ -1494,14 +1632,15 @@ def query_articles_by_member(
     if not rows:
         return []
 
-    article_ids = list({r["article_id"] for r in rows})
+    article_ids = list({r["article_id"] for r in rows if r.get("article_id")})
     if not article_ids:
         return []
 
+    # === Query artikel lengkap dengan join source ===
     try:
         articles_res = (
             sb.table("articles")
-            .select("*")
+            .select("*, source:media_sources(name,domain,tier)")
             .in_("id", article_ids)
             .order("published_at", desc=True)
             .execute()
@@ -1521,6 +1660,32 @@ def query_articles_by_member(
             if (a.get("curation_status") or "").upper() != "DISCARDED"
         ]
 
+    if not articles:
+        return []
+
+    # === Enrich dengan kategori (batch query) ===
+    cat_map: dict[str, list[dict]] = {}
+    if include_relations:
+        try:
+            cat_res = (
+                sb.table("article_categories")
+                .select("article_id, is_primary, category_score, "
+                        "category:dprd_categories(slug, name)")
+                .in_("article_id", article_ids)
+                .execute()
+            )
+            for r in (cat_res.data or []):
+                cat = r.get("category") or {}
+                cat_map.setdefault(r["article_id"], []).append({
+                    "slug": cat.get("slug"),
+                    "name": cat.get("name"),
+                    "is_primary": r.get("is_primary"),
+                    "score": r.get("category_score", 0),
+                })
+        except Exception as exc:
+            logger.debug("[QAB-MEMBER] categories join gagal: %s", exc)
+
+    # === Meta per article dari relasi ===
     meta_by_article: dict[str, list[dict]] = {}
     for r in rows:
         meta_by_article.setdefault(r["article_id"], []).append({
@@ -1531,11 +1696,20 @@ def query_articles_by_member(
             "context_snippet": r.get("context_snippet"),
         })
 
+    # === Merge ===
     for art in articles:
         art["_member_matches"] = meta_by_article.get(art["id"], [])
+        art["categories"] = cat_map.get(art["id"], [])
+        # Backward compat: date alias
+        if not art.get("date"):
+            art["date"] = art.get("published_at")
+        # source alias
+        if not art.get("source_name") and art.get("source"):
+            src = art["source"]
+            if isinstance(src, dict):
+                art["source_name"] = src.get("name")
 
     return articles
-
 
 def query_member_stats(member_name: str) -> dict:
     try:
@@ -1594,39 +1768,130 @@ def query_member_stats(member_name: str) -> dict:
 
 
 def query_members_mention_stats(limit: int = 20) -> list[dict]:
-    """Statistik berapa kali tiap anggota disebut (pakai dprd_members)."""
-    if not _ENABLED:
-        return []
+    """Top anggota paling sering disebut — hitung via COUNT(*).
 
+    article_members = junction table (TIDAK ada mention_count).
+    """
     sb = get_client()
     try:
-        res = sb.table("article_members").select("member_id").execute()
-        rels = res.data or []
-        counts = Counter(r["member_id"] for r in rels)
-
-        if not counts:
-            return []
-
-        member_res = (
-            sb.table("dprd_members")
-            .select("id, full_name, jabatan, komisi, fraksi, partai")
-            .in_("id", list(counts.keys()))
+        res = (
+            sb.table("article_members")
+            .select("member_id,dprd_members(id,full_name,jabatan,partai,fraksi)")
             .execute()
         )
-        members = {m["id"]: m for m in (member_res.data or [])}
-
-        out = []
-        for mid, cnt in counts.most_common(limit):
-            if mid in members:
-                row = dict(members[mid])
-                row["mention_count"] = cnt
-                out.append(row)
-        return out
+        raw = res.data or []
     except Exception as exc:
-        logger.error(f"query_members_mention_stats gagal: {exc}")
+        print(f"[error] query mention raw: {exc}")
+        return []
+
+    if not raw:
+        return []
+
+    from collections import Counter
+    counter: Counter = Counter()
+    member_info: dict = {}
+
+    for row in raw:
+        mid = row.get("member_id")
+        if not mid:
+            continue
+        counter[mid] += 1
+        if mid not in member_info:
+            dm = row.get("dprd_members")
+            if isinstance(dm, list) and dm:
+                dm = dm[0] if isinstance(dm[0], dict) else {}
+            member_info[mid] = dm if isinstance(dm, dict) else {}
+
+    return [
+        {
+            "member_id": mid,
+            "mention_count": cnt,
+            "dprd_members": member_info.get(mid, {}),
+        }
+        for mid, cnt in counter.most_common(limit)
+    ]
+
+def query_members_by_fraksi(fraksi_short: str) -> list[dict]:
+    """Ambil anggota berdasarkan fraksi short_name (F-PDIP, F-GOLKAR, dll.)."""
+    sb = get_client()
+    try:
+        res = (
+            sb.table("dprd_members")
+            .select("id,full_name,gelar,jabatan,partai,fraksi,faction_id,komisi")
+            .eq("fraksi", fraksi_short)
+            .order("id")
+            .execute()
+        )
+        return res.data or []
+    except Exception as exc:
+        print(f"[error] query_members_by_fraksi: {exc}")
         return []
 
 
+def query_members_by_komisi(komisi_code: str) -> list[dict]:
+    """Ambil anggota berdasarkan komisi code (KOMISI_1, KOMISI_2, dll.)."""
+    sb = get_client()
+    try:
+        res = (
+            sb.table("dprd_members")
+            .select("id,full_name,gelar,jabatan,partai,fraksi,faction_id,komisi")
+            .eq("komisi", komisi_code)
+            .order("id")
+            .execute()
+        )
+        return res.data or []
+    except Exception as exc:
+        print(f"[error] query_members_by_komisi: {exc}")
+        return []
+    
+def query_all_members() -> list[dict]:
+    """Ambil semua 55 members (50 dewan + 5 ASN) dari DB."""
+    sb = get_client()
+    try:
+        res = (
+            sb.table("dprd_members")
+            .select("id,full_name,gelar,jabatan,partai,fraksi,faction_id,komisi,is_pimpinan")
+            .order("id")
+            .execute()
+        )
+        return res.data or []
+    except Exception as exc:
+        print(f"[error] query_all_members: {exc}")
+        return []
+
+
+def query_members_asn() -> list[dict]:
+    """Ambil hanya staf ASN (id 52-56, tanpa partai/fraksi)."""
+    sb = get_client()
+    try:
+        res = (
+            sb.table("dprd_members")
+            .select("id,full_name,gelar,jabatan,partai,fraksi,faction_id,komisi,is_pimpinan")
+            .is_("fraksi", "null")
+            .order("id")
+            .execute()
+        )
+        return res.data or []
+    except Exception as exc:
+        print(f"[error] query_members_asn: {exc}")
+        return []
+
+
+def query_members_dewan() -> list[dict]:
+    """Ambil hanya anggota dewan (yang punya fraksi)."""
+    sb = get_client()
+    try:
+        res = (
+            sb.table("dprd_members")
+            .select("id,full_name,gelar,jabatan,partai,fraksi,faction_id,komisi,is_pimpinan")
+            .not_.is_("fraksi", "null")
+            .order("id")
+            .execute()
+        )
+        return res.data or []
+    except Exception as exc:
+        print(f"[error] query_members_dewan: {exc}")
+        return []
 # =====================================================
 # DIAGNOSTIC
 # =====================================================

@@ -1,28 +1,12 @@
 """Entry point: scrape → filter → sentimen → Supabase — TANPA BATASAN.
 
-Perubahan final v4 (CI HEADLESS):
-- persist=False di fetch_source (persist manual di main, batch)
-- Checkpoint JSON per sumber (crash-safe)
-- Deduplication via seen_urls
-- Cap artikel per sumber (MAX_ARTICLES_OFFICIAL / MAX_ARTICLES_MEDIA)
-- Log HTTP dikurangi, progress per sumber jelas
-- Fallback graceful jika Supabase tidak tersedia
-- Export JSON + HTML + stats di akhir
-- Mapping artikel → anggota (Nuzul Rachdy, dll.) via find_members_in_text
-
-CI HEADLESS SUPPORT (v3):
-- Env SKIP_GOV_SOURCES: skip sumber pemerintah (Bappeda/Pemkab/PPID)
-  Tapi DPRD TETAP diproses karena accessible dari GitHub Actions
-- Env MAX_PAGES_OVERRIDE: override max_pages per sumber
-- Env FETCH_DETAIL_ENABLED: override config.FETCH_DETAIL_ENABLED
-  (false = 3-5 menit, true = 12-26 menit)
-- Env CI / GITHUB_ACTIONS: mode headless (no color, exit code)
-
-CI EXIT CODE (v5 — fix partial=false):
-- exit 0 = sukses total ATAU partial (output tetap dihasilkan)
-- exit 1 = fatal (semua sumber gagal)
-- Partial TIDAK lagi dianggap fatal (sebelumnya exit 2 → bikin job FAILED)
-- Stats file divalidasi mtime agar tidak baca file basi dari run lama
+Perubahan final v6 (MEMBER-REL FIX):
+- FIX: `_save_member_relations()` sekarang:
+  * SELALU panggil `find_members_in_text()` (bukan hanya fallback)
+  * Log detail per artikel (INFO level)
+  * Log ringkasan per sumber (ditemukan vs tersimpan)
+  * Fallback: kalau article["members"] kosong, panggil langsung
+- KEEP: semua fitur v5 (CI exit code, partial → 0, dll.)
 """
 import json
 import logging
@@ -38,16 +22,12 @@ from rich.console import Console
 from rich.table import Table
 
 # === IMPORT CONFIG ===
-# FETCH_DETAIL_ENABLED di-alias supaya bisa di-override dari env var
 from config import (
     SOURCES, MAX_ARTICLES_OFFICIAL, MAX_ARTICLES_MEDIA,
     FETCH_DETAIL_ENABLED as _CFG_FETCH_DETAIL, SOURCE_TRUST,
 )
 
 # === OVERRIDE FETCH_DETAIL_ENABLED DARI ENV (untuk CI) ===
-# Prioritas: env var > config.py
-# Ini fix bug: sebelumnya workflow kirim FETCH_DETAIL_ENABLED=false
-# tapi diabaikan karena config.py override
 FETCH_DETAIL_ENABLED = os.getenv(
     "FETCH_DETAIL_ENABLED", str(_CFG_FETCH_DETAIL)
 ).lower() in ("1", "true", "yes", "y")
@@ -143,6 +123,7 @@ def _to_result_article(article: dict, source_name: str) -> dict:
         "dapils": article.get("dapils", []),
         "sentiment": article.get("sentiment"),
         "sentiment_score": article.get("sentiment_score"),
+        "members": article.get("members", []),
     }
 
 
@@ -151,44 +132,99 @@ def _write_json(path, data):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def _save_member_relations(filtered_articles: list[dict], source_name: str) -> int:
-    """Simpan relasi artikel → anggota yang disebut.
+def _save_member_relations(
+    filtered_articles: list[dict], source_name: str
+) -> int:
+    """Simpan relasi artikel → anggota (v4 — FINAL, robust).
 
-    Return: jumlah relasi yang berhasil disimpan.
+    Perbaikan:
+    - SELALU panggil find_members_in_text dari teks artikel
+    - Fallback ke article["members"] (hasil map_members) kalau kosong
+    - Fallback ke DB lookup kalau members_master tidak tersedia
+    - Log INFO per artikel (terlihat di CI)
+    - Log WARNING kalau artikel tidak ada di DB atau 0 tersimpan
+    - Return total saved
     """
     if not (_SUPABASE_ENABLED and _MEMBERS_ENABLED):
+        logging.warning(
+            "[MEMBER-REL] SKIP: supabase=%s, members=%s",
+            _SUPABASE_ENABLED, _MEMBERS_ENABLED,
+        )
         return 0
 
     total_saved = 0
+    total_found = 0
+    articles_with_members = 0
+    skipped_no_member = 0
+
     for article in filtered_articles:
         try:
+            title = (article.get("title") or "")[:60]
+
+            # === STEP 1: find_members_in_text dari teks ===
             text = " ".join([
                 article.get("title") or "",
                 article.get("summary") or "",
                 article.get("content") or "",
             ])
-            found = find_members_in_text(text)
+            found = find_members_in_text(text) if find_members_in_text else []
+
+            # === STEP 2: fallback ke article["members"] (hasil map_members) ===
             if not found:
+                found = article.get("members") or []
+
+            if not found:
+                skipped_no_member += 1
                 continue
 
+            total_found += len(found)
+            articles_with_members += 1
+
+            # === STEP 3: cari article_id di DB ===
             link = article.get("link") or article.get("url")
             if not link:
+                logging.warning(
+                    "[MEMBER-REL] skip tanpa link: %s", title,
+                )
                 continue
 
             art_row = sb_query_article_by_url(link)
             if not art_row or not art_row.get("id"):
+                logging.warning(
+                    "[MEMBER-REL] artikel tidak ada di DB: %s",
+                    link[:60],
+                )
                 continue
 
+            # === STEP 4: simpan ===
             n = sb_save_article_members(art_row["id"], found)
             total_saved += n
+
+            if n > 0:
+                logging.info(
+                    "[MEMBER-REL] %s → %d/%d anggota tersimpan",
+                    title, n, len(found),
+                )
+            else:
+                logging.warning(
+                    "[MEMBER-REL] %s → 0/%d tersimpan "
+                    "(cek log [MEM-FK-ERR] di atas)",
+                    title, len(found),
+                )
+
         except Exception as exc:
-            logging.debug(
-                "[MEMBER-REL] skip '%s': %s",
+            logging.warning(
+                "[MEMBER-REL] error '%s': %s",
                 (article.get("title") or "")[:50], exc,
             )
 
+    logging.info(
+        "[MEMBER-REL] %s: %d artikel dgn anggota, "
+        "%d ditemukan, %d tersimpan, %d tanpa anggota",
+        source_name, articles_with_members,
+        total_found, total_saved, skipped_no_member,
+    )
     return total_saved
-
 
 # =====================================================
 # MAIN
@@ -205,7 +241,6 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
 
     print_banner()
 
-    # Info konfigurasi aktif (penting untuk debugging)
     console.print(
         f"[dim]Config: fetch_detail={FETCH_DETAIL_ENABLED} | "
         f"skip_gov={skip_gov} | max_pages_override={max_pages_override or 'config'} | "
@@ -261,14 +296,12 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
         for s in sources_to_process:
             name_s = s.get("name", "")
             url_s = (s.get("url") or "").lower()
-            # DPRD selalu di-keep (accessible dari CI)
             if "DPRD Kuningan" in name_s or "dprd.kuningankab" in url_s:
                 filtered_sources.append(s)
                 console.print(
                     f"[dim]✅ KEEP {name_s} (DPRD accessible dari CI)[/dim]"
                 )
                 continue
-            # Skip sumber gov yang sudah terkonfirmasi block
             if name_s in _GOV_BLOCKED_NAMES:
                 console.print(f"[dim]⏭️  SKIP {name_s} (block IP luar ID)[/dim]")
                 skipped_count += 1
@@ -501,7 +534,7 @@ def main(seed_only: bool = False, skip_supabase: bool = False):
 
 
 # =====================================================
-# HELPERS: CI EXIT CODE (v5)
+# HELPERS: CI EXIT CODE
 # =====================================================
 def _append_step_summary(msg: str):
     """Tulis ke $GITHUB_STEP_SUMMARY kalau ada (muncul di UI Actions)."""
@@ -516,11 +549,7 @@ def _append_step_summary(msg: str):
 
 
 def _find_fresh_stats_file(min_mtime: float):
-    """Cari file statistik_dprd_kuningan_*.json yang dibuat SETELAH min_mtime.
-
-    Tujuan: hindari baca file basi dari run sebelumnya (glob bisa acak).
-    Return: (path, data) atau (None, None) kalau tidak ada yang fresh.
-    """
+    """Cari file statistik_dprd_kuningan_*.json yang dibuat SETELAH min_mtime."""
     import glob
     candidates = sorted(glob.glob("statistik_dprd_kuningan_*.json"))
     for path in reversed(candidates):
@@ -597,7 +626,6 @@ if __name__ == "__main__":
         os.getenv("GITHUB_ACTIONS")
     )
 
-    # CI: matikan color untuk readability log
     if is_ci:
         try:
             from rich.console import Console as _C
@@ -605,7 +633,6 @@ if __name__ == "__main__":
         except Exception:
             pass
 
-    # Catat waktu mulai — dipakai untuk validasi stats file "fresh"
     _run_started_at = datetime.now().timestamp()
 
     main(seed_only=seed_only, skip_supabase=skip_supabase)
