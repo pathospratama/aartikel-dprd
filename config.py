@@ -1,11 +1,10 @@
-"""Konfigurasi sumber berita DPRD Kuningan — v8 FINAL.
+"""Konfigurasi sumber berita DPRD Kuningan — v10 FINAL.
 
-Perbaikan v8:
-- HEADERS tidak lagi set Accept-Encoding manual (biar requests handle gzip/br)
-- Tambah api_urls & feed_urls untuk semua sumber WordPress
-- Selector diselaraskan dengan tema WordPress/JNews/Bootstrap
-- Tambah MAX_ARTICLES_*, FETCH_DETAIL_ENABLED, SOURCE_TRUST untuk main.py
-- Tambah SUPABASE_URL/KEY (opsional, override dari .env)
+Fitur lengkap:
+- Konfigurasi 21 sumber berita (Resmi DPRD, Semi-Resmi Pemkab/PPID, dan Media Lokal/Regional).
+- Selector spesifik untuk listing & halaman detail beserta exclude_selectors anti-noise.
+- Bobot kepercayaan sumber (SOURCE_TRUST) dan penalti wilayah luar Kuningan.
+- Kamus kata kunci sentimen (positif, negatif, netral) dan kategori domain.
 """
 from __future__ import annotations
 
@@ -22,10 +21,6 @@ BULAN_ID = {
     "september": 9, "oktober": 10, "november": 11, "desember": 12,
 }
 
-# =====================================================
-# HEADERS — JANGAN set Accept-Encoding manual!
-# requests handle gzip/deflate/br otomatis jika brotli terinstall
-# =====================================================
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -37,7 +32,6 @@ HEADERS = {
         "image/avif,image/webp,*/*;q=0.8"
     ),
     "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
-    # ⚠️ JANGAN set Accept-Encoding manual — biarkan requests handle
     "Connection": "keep-alive",
     "Upgrade-Insecure-Requests": "1",
     "Sec-Fetch-Dest": "document",
@@ -55,25 +49,17 @@ HEADERS_EXTENDED = {
     "Sec-CH-UA-Platform": '"macOS"',
 }
 
-# =====================================================
-# KONFIGURASI PIPELINE (dipakai main.py)
-# =====================================================
-MAX_ARTICLES_OFFICIAL = 1000   # cap artikel per sumber resmi
-MAX_ARTICLES_MEDIA = 500      # cap artikel per sumber media
+MAX_ARTICLES_OFFICIAL = 1000
+MAX_ARTICLES_MEDIA = 500
+FETCH_DETAIL_ENABLED = True
 
-FETCH_DETAIL_ENABLED = True   # fetch halaman detail per artikel
-                              # Set False untuk test cepat (2-5 menit vs 30-60 menit)
-
-# Trust score per sumber (0-1) — dipakai scoring.py
 SOURCE_TRUST = {
-    # === Resmi ===
     "DPRD Kuningan (Resmi)": 1.0,
     "Bappeda Kuningan": 0.95,
     "Pemkab Kuningan — Kategori Daerah": 0.95,
     "Pemkab Kuningan — Publikasi Berita": 0.95,
     "Pemkab Kuningan — Publikasi Pengumuman": 0.9,
     "PPID Kuningan": 0.85,
-    # === Media ===
     "Kuningan Mass": 0.75,
     "Kuningan Jabar Info": 0.75,
     "Inilah Kuningan": 0.8,
@@ -91,9 +77,6 @@ SOURCE_TRUST = {
     "Detik (Tag Kuningan)": 0.85,
 }
 
-# =====================================================
-# KONSTANTA FILTER WILAYAH
-# =====================================================
 OTHER_REGIONS = (
     "jakarta", "bandung", "surabaya", "semarang", "yogyakarta",
     "medan", "makassar", "palembang", "denpasar", "balikpapan",
@@ -125,8 +108,15 @@ OFFICIAL_SOURCES = [
             "image": "img",
         },
         "detail": {
-            "content": "article.newsSingleWrap",
-            "content_fallback": "article p, article h2, article h3, article li",
+            "content": (
+                "article.newsSingleWrap, .newsSingleWrap .textWrap, "
+                "article.newsSingleWrap, .newsContent, .article-content, "
+                ".entry-content, .post-content, article, main"
+            ),
+            "content_fallback": (
+                "article p, article h2, article h3, article li, "
+                "main p, main div p"
+            ),
             "author": ".author, .penulis, [rel='author']",
             "date": ".tanggal, time, .date, .post-date",
             "category": ".category, .kategori, .tags a",
@@ -181,18 +171,11 @@ OFFICIAL_SOURCES = [
 # SUMBER SEMI-RESMI PEMERINTAH
 # =====================================================
 SEMI_OFFICIAL_SOURCES = [
-        # =====================================================
-    # PEMKAB KUNINGAN — 3 sumber (dengan API WordPress)
-    # =====================================================
     {
         "name": "Pemkab Kuningan — Kategori Daerah",
         "url": "https://kuningankab.go.id/home/category/daerah/",
-        "api_urls": [
-            "https://kuningankab.go.id/home/wp-json/wp/v2/posts?_embed=1",
-        ],
-        "feed_urls": [
-            "https://kuningankab.go.id/home/feed/",
-        ],
+        "api_urls": ["https://kuningankab.go.id/home/wp-json/wp/v2/posts?_embed=1"],
+        "feed_urls": ["https://kuningankab.go.id/home/feed/"],
         "fallback_urls": [
             "https://kuningankab.go.id/home/publikasi-berita/",
             "https://kuningankab.go.id/home/",
@@ -221,9 +204,7 @@ SEMI_OFFICIAL_SOURCES = [
     {
         "name": "Pemkab Kuningan — Publikasi Berita",
         "url": "https://kuningankab.go.id/home/publikasi-berita/",
-        "api_urls": [
-            "https://kuningankab.go.id/home/wp-json/wp/v2/posts?_embed=1",
-        ],
+        "api_urls": ["https://kuningankab.go.id/home/wp-json/wp/v2/posts?_embed=1"],
         "feed_urls": [
             "https://kuningankab.go.id/home/publikasi-berita/feed/",
             "https://kuningankab.go.id/home/feed/",
@@ -256,9 +237,7 @@ SEMI_OFFICIAL_SOURCES = [
     {
         "name": "Pemkab Kuningan — Publikasi Pengumuman",
         "url": "https://kuningankab.go.id/home/publikasi-pengumuman/",
-        "api_urls": [
-            "https://kuningankab.go.id/home/wp-json/wp/v2/posts?_embed=1",
-        ],
+        "api_urls": ["https://kuningankab.go.id/home/wp-json/wp/v2/posts?_embed=1"],
         "feed_urls": [
             "https://kuningankab.go.id/home/publikasi-pengumuman/feed/",
             "https://kuningankab.go.id/home/feed/",
@@ -320,7 +299,6 @@ SEMI_OFFICIAL_SOURCES = [
 # SUMBER MEDIA — LOKAL & REGIONAL
 # =====================================================
 MEDIA_SOURCES = [
-    # === kuninganmass.com ===
     {
         "name": "Kuningan Mass",
         "url": "https://kuninganmass.com/?s=dprd",
@@ -328,7 +306,7 @@ MEDIA_SOURCES = [
         "feed_urls": ["https://kuninganmass.com/feed/"],
         "fallback_urls": ["https://kuninganmass.com/"],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 5,
         "selectors": {
             "item": ".post, article, div[class*='post']",
             "title": ".entry-title, h2, h3",
@@ -347,7 +325,6 @@ MEDIA_SOURCES = [
             "exclude_selectors": "nav, header, footer, aside, .sidebar, .widget, .related-posts, .sharedaddy",
         },
     },
-    # === kuninganjabarinfo.id ===
     {
         "name": "Kuningan Jabar Info",
         "url": "https://kuninganjabarinfo.id/category/dprd/",
@@ -355,7 +332,7 @@ MEDIA_SOURCES = [
         "feed_urls": ["https://kuninganjabarinfo.id/feed/"],
         "fallback_urls": ["https://kuninganjabarinfo.id/"],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 5,
         "selectors": {
             "item": "article, .post, .td_module_wrap, .card, div[class*='post']",
             "title": ".title, h2, h3, .entry-title",
@@ -378,7 +355,6 @@ MEDIA_SOURCES = [
             "exclude_selectors": "nav, header, footer, aside, .sidebar, .widget, .related-posts",
         },
     },
-    # === inilahkuningan.com ===
     {
         "name": "Inilah Kuningan",
         "url": "https://inilahkuningan.com/indeks-berita/",
@@ -389,13 +365,13 @@ MEDIA_SOURCES = [
             "https://inilahkuningan.com/category/berita/",
         ],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 5,
         "selectors": {
-            "item": "article, .post, .news-item, .card, .berita-item, div[class*='post']",
-            "title": "h2, h3, .title, .entry-title",
-            "link": "h2 a, h3 a, .title a, a[href*='inilahkuningan.com']",
+            "item": "div.indeks-item.media, article, .post, .news-item, .card, .berita-item, div[class*='post']",
+            "title": "h2, h3, .title, .entry-title, .indeks-text h2, .indeks-text h3",
+            "link": "h2 a, h3 a, .title a, a[href*='inilahkuningan.com'], .indeks-text a",
             "date": ".date, time, .tanggal, .entry-date",
-            "summary": "p, .summary, .excerpt",
+            "summary": "p, .summary, .excerpt, .indeks-text p",
             "image": "img, img[data-src], img[data-lazy-src]",
         },
         "detail": {
@@ -411,13 +387,12 @@ MEDIA_SOURCES = [
             "exclude_selectors": "nav, header, footer, aside, .sidebar, .widget, .menu",
         },
     },
-    # === jabar.antaranews.com ===
     {
         "name": "Antara News Jabar",
         "url": "https://jabar.antaranews.com/tag/kuningan",
         "fallback_urls": ["https://jabar.antaranews.com/"],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 5,
         "selectors": {
             "item": "div[class*='card'], article, .post, .news-item",
             "title": "h2, h3, .title, .entry-title",
@@ -439,16 +414,12 @@ MEDIA_SOURCES = [
             "exclude_selectors": "nav, header, footer, aside, .sidebar, .widget, .related-posts",
         },
     },
-    # === rri.co.id ===
     {
         "name": "RRI Kuningan",
         "url": "https://rri.co.id/kuningan",
-        "fallback_urls": [
-            "https://rri.co.id/",
-            "https://rri.co.id/berita",
-        ],
+        "fallback_urls": ["https://rri.co.id/", "https://rri.co.id/berita"],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 5,
         "selectors": {
             "item": "article, .post, .news-item, .card, div[class*='post'], div[class*='news']",
             "title": "h2, h3, .title, .entry-title",
@@ -470,13 +441,12 @@ MEDIA_SOURCES = [
             "exclude_selectors": "nav, header, footer, aside, .sidebar, .widget, .menu",
         },
     },
-    # === Radar Kuningan ===
     {
         "name": "Radar Kuningan",
         "url": "https://radarkuningan.disway.id/",
         "fallback_urls": [],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 5,
         "selectors": {
             "item": "div[class*='post'], article, .news-item",
             "title": "a[title], h2, h3, .title, .entry-title",
@@ -495,15 +465,14 @@ MEDIA_SOURCES = [
             "exclude_selectors": "nav, header, footer, aside, .sidebar, .widget, .related-posts, .sharedaddy, .menu",
         },
     },
-    # === Kabar Kuningan (PR) ===
     {
         "name": "Kabar Kuningan (PR)",
         "url": "https://kabarkuningan.pikiran-rakyat.com/",
         "fallback_urls": ["https://kabarkuningan.pikiran-rakyat.com/kabar-kuningan"],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 5,
         "selectors": {
-            "item": "div.pt-10, li.pt-10, div[class*='pt-10'], div[class*='card'], article, .post",
+            "item": "div.hl__b-item, div.pt-10, li.pt-10, div[class*='pt-10'], div[class*='card'], article, .post",
             "title": "h2, h3, .title, .entry-title",
             "link": "a[href*='/kabar-kuningan/'], a[href*='pikiran-rakyat.com/'], h2 a, h3 a",
             "date": ".date, time, .entry-date, .post-date",
@@ -520,7 +489,6 @@ MEDIA_SOURCES = [
             "exclude_selectors": "nav, header, footer, aside, .sidebar, .widget, .related-posts, .sharedaddy, .menu",
         },
     },
-    # === Potret Kuningan ===
     {
         "name": "Potret Kuningan",
         "url": "https://potretkuningan.com/category/headline/",
@@ -531,9 +499,9 @@ MEDIA_SOURCES = [
             "https://potretkuningan.com/?s=dprd",
         ],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 5,
         "selectors": {
-            "item": "article, .post, .td_module_wrap, .card, .news-item, div[class*='post']",
+            "item": "div.media.media-item, article, .post, .td_module_wrap, .card, .news-item, div[class*='post']",
             "title": "h2, h3, .entry-title, .title",
             "link": "h2 a, h3 a, .entry-title a, a[href*='potretkuningan.com']",
             "date": ".date, time, .entry-date",
@@ -550,7 +518,6 @@ MEDIA_SOURCES = [
             "exclude_selectors": "nav, header, footer, aside, .sidebar, .widget, .related-posts, .sharedaddy",
         },
     },
-    # === Media Kuningan ===
     {
         "name": "Media Kuningan",
         "url": "https://mediakuningan.com/",
@@ -561,7 +528,7 @@ MEDIA_SOURCES = [
             "https://mediakuningan.com/?s=dprd",
         ],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 5,
         "selectors": {
             "item": "article, .post, .td_module_wrap, .card, div[class*='post']",
             "title": "h2, h3, .entry-title",
@@ -580,7 +547,6 @@ MEDIA_SOURCES = [
             "exclude_selectors": "nav, header, footer, aside, .sidebar, .widget, .related-posts",
         },
     },
-    # === Ciremai Today ===
     {
         "name": "Ciremai Today",
         "url": "https://ciremaitoday.com/",
@@ -591,7 +557,7 @@ MEDIA_SOURCES = [
             "https://ciremaitoday.com/category/berita/",
         ],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 5,
         "selectors": {
             "item": "div[class*='post'], article, .td_module_wrap",
             "title": "h2, h3, .entry-title, .title",
@@ -610,7 +576,6 @@ MEDIA_SOURCES = [
             "exclude_selectors": "nav, header, footer, aside, .sidebar, .widget, .related-posts, .list-content",
         },
     },
-    # === iNews Kuningan ===
     {
         "name": "iNews Kuningan",
         "url": "https://kuningan.inews.id/",
@@ -619,7 +584,7 @@ MEDIA_SOURCES = [
             "https://kuningan.inews.id/peristiwa",
         ],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 5,
         "selectors": {
             "item": "article, .post, .news-item, .card, .list-news, div[class*='card']",
             "title": "article h2, h2, h3, .title, .entry-title",
@@ -638,7 +603,6 @@ MEDIA_SOURCES = [
             "exclude_selectors": "nav, header, footer, aside, .sidebar, .widget, .related-posts, .menu",
         },
     },
-    # === Kuningan Religi ===
     {
         "name": "Kuningan Religi",
         "url": "https://kuninganreligi.com/",
@@ -649,7 +613,7 @@ MEDIA_SOURCES = [
             "https://kuninganreligi.com/?s=dprd",
         ],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 3,
         "selectors": {
             "item": "article, .post, .td_module_wrap, div[class*='post']",
             "title": "h2, h3, .entry-title",
@@ -668,13 +632,12 @@ MEDIA_SOURCES = [
             "exclude_selectors": "nav, header, footer, aside, .sidebar, .widget",
         },
     },
-    # === Media Identitas ===
     {
         "name": "Media Identitas",
         "url": "https://mediaidentitas.com/",
         "fallback_urls": ["https://mediaidentitas.com/category/berita/"],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 3,
         "selectors": {
             "item": ".post, article, .td_module_wrap, div[class*='post']",
             "title": ".entry-title, h2, h3",
@@ -693,7 +656,6 @@ MEDIA_SOURCES = [
             "exclude_selectors": "nav, header, footer, aside, .sidebar, .widget",
         },
     },
-    # === Kuningan News ===
     {
         "name": "Kuningan News",
         "url": "https://www.kuningannews.com/",
@@ -702,7 +664,7 @@ MEDIA_SOURCES = [
             "https://www.kuningannews.com/search/label/Politik",
         ],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 3,
         "selectors": {
             "item": "div[class*='post'], .post, .post-outer, article",
             "title": "h2, h3, .post-title, .entry-title",
@@ -721,13 +683,12 @@ MEDIA_SOURCES = [
             "exclude_selectors": "nav, header, footer, aside, .widget, .PopularPosts, .post-snippet, .list-label-widget-content, .blog-pager, .sidebar-invisible, .header-image-wrapper",
         },
     },
-    # === Detik (Tag Kuningan) ===
     {
         "name": "Detik (Tag Kuningan)",
         "url": "https://www.detik.com/tag/kuningan",
         "fallback_urls": ["https://www.detik.com/tag/kabupaten-kuningan"],
         "is_official": False,
-        "max_pages": 10,
+        "max_pages": 5,
         "selectors": {
             "item": "article",
             "title": ".title, h2, h3",
@@ -753,7 +714,7 @@ SOURCES = OFFICIAL_SOURCES + SEMI_OFFICIAL_SOURCES + MEDIA_SOURCES
 
 
 # =====================================================
-# HTML SNAPSHOT PROFILES (untuk fallback lokal)
+# HTML SNAPSHOT PROFILES
 # =====================================================
 HTML_SNAPSHOT_PROFILES = {
     "DPRD Kuningan (Resmi)": {
@@ -797,323 +758,104 @@ HTML_SNAPSHOT_PROFILES = {
 
 
 # =====================================================
-# SUPABASE (override dari .env jika tersedia)
+# SUPABASE
 # =====================================================
 SUPABASE_URL = os.getenv("SUPABASE_URL", "")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
+SUPABASE_KEY = (
+    os.getenv("SUPABASE_SERVICE_KEY")
+    or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+    or os.getenv("SUPABASE_KEY", "")
+)
+
 
 # =====================================================
-# SENTIMENT KEYWORDS (dipakai sentiment.py)
-# =====================================================
-# =====================================================
-# SENTIMENT KEYWORDS (dipakai sentiment.py)
-# Format: {kategori: {kata: bobot}} — bobot 0.5 s/d 1.5
+# SENTIMENT KEYWORDS
 # =====================================================
 SENTIMENT_KEYWORDS = {
     "positif": {
-        # Prestasi & capaian (bobot tinggi)
-        "berhasil": 1.2,
-        "sukses": 1.2,
-        "maju": 0.8,
-        "prestasi": 1.3,
-        "juara": 1.3,
-        "menang": 1.2,
-        "apresiasi": 1.1,
-        "pujian": 1.1,
-        "terbaik": 1.3,
-        "unggul": 1.0,
-        "inovatif": 1.0,
-        "kreatif": 0.9,
-        "inspiratif": 1.1,
-        "bermanfaat": 1.0,
-        "efektif": 0.9,
-        "efisien": 0.9,
-
-        # Pembangunan & perbaikan
-        "pembangunan": 1.0,
-        "perbaikan": 1.0,
-        "peningkatan": 1.0,
-        "kemajuan": 1.1,
-        "peresmian": 0.9,
-        "diresmikan": 0.9,
-        "diluncurkan": 0.9,
-        "dibangun": 0.8,
-        "direnovasi": 0.8,
-        "diperbaiki": 0.9,
-        "ditingkatkan": 0.9,
-        "diperluas": 0.8,
-
-        # Program & bantuan
-        "bantuan": 1.0,
-        "santunan": 0.9,
-        "beasiswa": 1.1,
-        "subsidi": 0.8,
-        "stimulus": 0.8,
-        "program": 0.6,
-        "peluncuran": 0.8,
-        "pelatihan": 0.9,
-        "pemberdayaan": 1.0,
-        "sosialisasi": 0.7,
-        "edukasi": 0.9,
-        "penyuluhan": 0.8,
-        "fasilitas": 0.9,
-
-        # Pelayanan publik
-        "pelayanan": 0.9,
-        "layanan": 0.9,
-        "transparan": 1.1,
-        "akuntabel": 1.1,
-        "responsif": 1.0,
-        "cepat": 0.7,
-        "ramah": 0.9,
-        "memuaskan": 1.2,
-        "terpadu": 0.8,
-        "digitalisasi": 0.8,
-        "modernisasi": 0.9,
-        "inovasi": 0.9,
-
-        # Dukungan & kolaborasi
-        "dukungan": 0.9,
-        "sinergi": 1.0,
-        "kolaborasi": 1.0,
-        "kerja sama": 0.9,
-        "kerjasama": 0.9,
-        "gotong royong": 1.0,
-        "partisipasi": 0.8,
-        "kemitraan": 0.9,
-
-        # Kesehatan & kesejahteraan
-        "sehat": 0.9,
-        "sejahtera": 1.1,
-        "makmur": 1.1,
-        "bahagia": 1.0,
-        "pulih": 0.9,
-        "pemulihan": 0.9,
-        "penanganan": 0.7,
-        "penanggulangan": 0.7,
-
-        # Pendidikan
-        "pendidikan": 0.7,
-        "sekolah": 0.5,
-        "kampus": 0.6,
-        "lulus": 1.0,
-        "wisuda": 0.9,
-        "riset": 0.7,
-        "penelitian": 0.7,
-
-        # Ekonomi
-        "ekonomi": 0.6,
-        "pertumbuhan": 1.0,
-        "investasi": 0.9,
-        "usaha": 0.6,
-        "UMKM": 0.9,
-        "lapangan kerja": 1.1,
-        "pendapatan": 0.8,
-        "kesejahteraan": 1.1,
+        "berhasil": 1.2, "sukses": 1.2, "maju": 0.8, "prestasi": 1.3,
+        "juara": 1.3, "menang": 1.2, "apresiasi": 1.1, "pujian": 1.1,
+        "terbaik": 1.3, "unggul": 1.0, "inovatif": 1.0, "kreatif": 0.9,
+        "inspiratif": 1.1, "bermanfaat": 1.0, "efektif": 0.9, "efisien": 0.9,
+        "pembangunan": 1.0, "perbaikan": 1.0, "peningkatan": 1.0,
+        "kemajuan": 1.1, "peresmian": 0.9, "diresmikan": 0.9,
+        "diluncurkan": 0.9, "dibangun": 0.8, "direnovasi": 0.8,
+        "diperbaiki": 0.9, "ditingkatkan": 0.9, "diperluas": 0.8,
+        "bantuan": 1.0, "santunan": 0.9, "beasiswa": 1.1, "subsidi": 0.8,
+        "stimulus": 0.8, "program": 0.6, "peluncuran": 0.8, "pelatihan": 0.9,
+        "pemberdayaan": 1.0, "sosialisasi": 0.7, "edukasi": 0.9,
+        "penyuluhan": 0.8, "fasilitas": 0.9, "pelayanan": 0.9,
+        "layanan": 0.9, "transparan": 1.1, "akuntabel": 1.1,
+        "responsif": 1.0, "cepat": 0.7, "ramah": 0.9, "memuaskan": 1.2,
+        "terpadu": 0.8, "digitalisasi": 0.8, "modernisasi": 0.9, "inovasi": 0.9,
+        "dukungan": 0.9, "sinergi": 1.0, "kolaborasi": 1.0,
+        "kerja sama": 0.9, "kerjasama": 0.9, "gotong royong": 1.0,
+        "partisipasi": 0.8, "kemitraan": 0.9, "sehat": 0.9,
+        "sejahtera": 1.1, "makmur": 1.1, "bahagia": 1.0, "pulih": 0.9,
+        "pemulihan": 0.9, "penanganan": 0.7, "penanggulangan": 0.7,
+        "pendidikan": 0.7, "sekolah": 0.5, "kampus": 0.6, "lulus": 1.0,
+        "wisuda": 0.9, "riset": 0.7, "penelitian": 0.7, "ekonomi": 0.6,
+        "pertumbuhan": 1.0, "investasi": 0.9, "usaha": 0.6, "umkm": 0.9,
+        "lapangan kerja": 1.1, "pendapatan": 0.8, "kesejahteraan": 1.1,
     },
     "negatif": {
-        # Masalah & kegagalan (bobot tinggi)
-        "gagal": 1.3,
-        "kegagalan": 1.3,
-        "buruk": 1.2,
-        "rusak": 1.1,
-        "hancur": 1.3,
-        "ambruk": 1.3,
-        "kecelakaan": 1.2,
-        "bencana": 1.2,
-        "musibah": 1.2,
-        "korban": 1.0,
-        "tewas": 1.3,
-        "meninggal": 1.2,
-        "luka": 1.0,
-        "cedera": 1.0,
-        "kritis": 1.0,
-        "darurat": 1.1,
-
-        # Korupsi & penyimpangan (bobot sangat tinggi)
-        "korupsi": 1.5,
-        "suap": 1.5,
-        "gratifikasi": 1.4,
-        "penyelewengan": 1.4,
-        "penyalahgunaan": 1.4,
-        "mark-up": 1.3,
-        "markup": 1.3,
-        "penggelapan": 1.4,
-        "pencucian uang": 1.5,
-        "penipuan": 1.4,
-        "tipu": 1.2,
-        "curang": 1.3,
-        "manipulasi": 1.3,
-        "rekayasa": 1.0,
-
-        # Konflik & perselisihan
-        "konflik": 1.1,
-        "sengketa": 1.1,
-        "perselisihan": 1.0,
-        "pertikaian": 1.1,
-        "bentrokan": 1.2,
-        "kerusuhan": 1.3,
-        "demo": 0.9,
-        "protes": 1.1,
-        "mogok": 1.0,
-        "tuntutan": 0.9,
-        "gugatan": 1.0,
-        "somasi": 1.0,
-        "dilaporkan": 0.9,
-        "tersangka": 1.2,
-
-        # Kritik & kecaman
-        "kritik": 1.1,
-        "kecaman": 1.2,
-        "kecam": 1.1,
-        "tolak": 1.0,
-        "menolak": 1.0,
-        "kekecewaan": 1.2,
-        "kecewa": 1.1,
-        "keluhan": 1.0,
-        "mengeluh": 1.0,
-        "komplain": 1.0,
-        "masalah": 0.8,
-        "persoalan": 0.8,
-        "problematika": 0.9,
-        "permasalahan": 0.9,
-
-        # Hukum & pidana
-        "pidana": 1.1,
-        "hukum": 0.5,
-        "penjara": 1.2,
-        "dipenjara": 1.2,
-        "ditahan": 1.1,
-        "ditangkap": 1.2,
-        "ditetapkan": 0.8,
-        "terdakwa": 1.1,
-        "vonis": 1.0,
-        "putusan": 0.7,
-        "sidang": 0.5,
-        "penyelidikan": 0.8,
-        "penyidikan": 0.9,
-        "kasus": 0.7,
-        "perkara": 0.7,
-
-        # Buruk & merugikan
-        "rugi": 1.2,
-        "kerugian": 1.2,
-        "merugikan": 1.2,
-        "bangkrut": 1.4,
-        "pailit": 1.4,
-        "krisis": 1.3,
-        "kemiskinan": 1.2,
-        "miskin": 1.0,
-        "pengangguran": 1.2,
-
-        # Kesehatan
-        "sakit": 1.0,
-        "penyakit": 1.0,
-        "wabah": 1.3,
-        "pandemi": 1.3,
-        "infeksi": 1.1,
-        "stunting": 1.2,
-        "gizi buruk": 1.3,
-        "malnutrisi": 1.2,
-        "kematian": 1.3,
-
-        # Infrastruktur
-        "jalan rusak": 1.3,
-        "jembatan rusak": 1.3,
-        "banjir": 1.2,
-        "longsor": 1.2,
-        "kebakaran": 1.2,
-        "kemacetan": 0.9,
-        "polusi": 1.0,
-        "pencemaran": 1.2,
-        "limbah": 1.0,
-
-        # Tata kelola
-        "tidak transparan": 1.2,
-        "tidak akuntabel": 1.2,
-        "tidak profesional": 1.1,
-        "tidak kompeten": 1.1,
-        "tidak responsif": 1.0,
-        "lambat": 0.9,
-        "lamban": 0.9,
-        "berbelit": 1.0,
-        "rumit": 0.8,
-        "tidak jelas": 0.9,
+        "gagal": 1.3, "kegagalan": 1.3, "buruk": 1.2, "rusak": 1.1,
+        "hancur": 1.3, "ambruk": 1.3, "kecelakaan": 1.2, "bencana": 1.2,
+        "musibah": 1.2, "korban": 1.0, "tewas": 1.3, "meninggal": 1.2,
+        "luka": 1.0, "cedera": 1.0, "kritis": 1.0, "darurat": 1.1,
+        "korupsi": 1.5, "suap": 1.5, "gratifikasi": 1.4,
+        "penyelewengan": 1.4, "penyalahgunaan": 1.4, "mark-up": 1.3,
+        "markup": 1.3, "penggelapan": 1.4, "pencucian uang": 1.5,
+        "penipuan": 1.4, "tipu": 1.2, "curang": 1.3, "manipulasi": 1.3,
+        "rekayasa": 1.0, "konflik": 1.1, "sengketa": 1.1,
+        "perselisihan": 1.0, "pertikaian": 1.1, "bentrokan": 1.2,
+        "kerusuhan": 1.3, "demo": 0.9, "protes": 1.1, "mogok": 1.0,
+        "tuntutan": 0.9, "gugatan": 1.0, "somasi": 1.0, "dilaporkan": 0.9,
+        "tersangka": 1.2, "kritik": 1.1, "kecaman": 1.2, "kecam": 1.1,
+        "tolak": 1.0, "menolak": 1.0, "kekecewaan": 1.2, "kecewa": 1.1,
+        "keluhan": 1.0, "mengeluh": 1.0, "komplain": 1.0, "masalah": 0.8,
+        "persoalan": 0.8, "problematika": 0.9, "permasalahan": 0.9,
+        "pidana": 1.1, "hukum": 0.5, "penjara": 1.2, "dipenjara": 1.2,
+        "ditahan": 1.1, "ditangkap": 1.2, "ditetapkan": 0.8,
+        "terdakwa": 1.1, "vonis": 1.0, "putusan": 0.7, "sidang": 0.5,
+        "penyelidikan": 0.8, "penyidikan": 0.9, "kasus": 0.7, "perkara": 0.7,
+        "rugi": 1.2, "kerugian": 1.2, "merugikan": 1.2, "bangkrut": 1.4,
+        "pailit": 1.4, "krisis": 1.3, "kemiskinan": 1.2, "miskin": 1.0,
+        "pengangguran": 1.2, "sakit": 1.0, "penyakit": 1.0, "wabah": 1.3,
+        "pandemi": 1.3, "infeksi": 1.1, "stunting": 1.2, "gizi buruk": 1.3,
+        "malnutrisi": 1.2, "kematian": 1.3, "jalan rusak": 1.3,
+        "jembatan rusak": 1.3, "banjir": 1.2, "longsor": 1.2,
+        "kebakaran": 1.2, "kemacetan": 0.9, "polusi": 1.0,
+        "pencemaran": 1.2, "limbah": 1.0, "tidak transparan": 1.2,
+        "tidak akuntabel": 1.2, "tidak profesional": 1.1,
+        "tidak kompeten": 1.1, "tidak responsif": 1.0, "lambat": 0.9,
+        "lamban": 0.9, "berbelit": 1.0, "rumit": 0.8, "tidak jelas": 0.9,
         "tidak pasti": 0.8,
     },
     "netral": {
-        # Kegiatan & proses (bobot rendah — hanya penanda, bukan sentiment)
-        "rapat": 0.5,
-        "sidang": 0.5,
-        "paripurna": 0.5,
-        "musyawarah": 0.5,
-        "diskusi": 0.4,
-        "pertemuan": 0.4,
-        "kunjungan": 0.4,
-        "studi": 0.4,
-        "banding": 0.4,
-        "evaluasi": 0.5,
-        "monitoring": 0.5,
-        "pengawasan": 0.5,
-        "verifikasi": 0.4,
-        "klarifikasi": 0.4,
-        "audiensi": 0.4,
-        "konsultasi": 0.4,
-        "koordinasi": 0.4,
-        "sosialisasi": 0.4,
-
-        # Administrasi
-        "peraturan": 0.4,
-        "undang-undang": 0.4,
-        "kebijakan": 0.4,
-        "regulasi": 0.4,
-        "perda": 0.4,
-        "raperda": 0.4,
-        "keputusan": 0.4,
-        "surat": 0.3,
-        "dokumen": 0.3,
-        "laporan": 0.4,
-        "data": 0.3,
-        "informasi": 0.3,
-        "pengumuman": 0.3,
-
-        # Angka & statistik
-        "persen": 0.3,
-        "jumlah": 0.3,
-        "total": 0.3,
-        "statistik": 0.3,
-        "target": 0.4,
-        "realisasi": 0.4,
-        "anggaran": 0.4,
-        "APBD": 0.4,
-        "pagu": 0.4,
-
-        # Jabatan & institusi
-        "komisi": 0.3,
-        "fraksi": 0.3,
-        "badan": 0.3,
-        "dprd": 0.3,
-        "pemkab": 0.3,
-        "pemda": 0.3,
-        "dinas": 0.3,
-        "bupati": 0.3,
-        "wakil": 0.3,
-        "anggota": 0.3,
-        "ketua": 0.3,
-
-        # Proses hukum (netral)
-        "pemeriksaan": 0.4,
-        "peninjauan": 0.4,
-        "penelitian": 0.4,
-        "kajian": 0.4,
-        "pembahasan": 0.4,
-        "pengesahan": 0.4,
-        "penetapan": 0.4,
+        "rapat": 0.5, "sidang": 0.5, "paripurna": 0.5, "musyawarah": 0.5,
+        "diskusi": 0.4, "pertemuan": 0.4, "kunjungan": 0.4, "studi": 0.4,
+        "banding": 0.4, "evaluasi": 0.5, "monitoring": 0.5,
+        "pengawasan": 0.5, "verifikasi": 0.4, "klarifikasi": 0.4,
+        "audiensi": 0.4, "konsultasi": 0.4, "koordinasi": 0.4,
+        "sosialisasi": 0.4, "peraturan": 0.4, "undang-undang": 0.4,
+        "kebijakan": 0.4, "regulasi": 0.4, "perda": 0.4, "raperda": 0.4,
+        "keputusan": 0.4, "surat": 0.3, "dokumen": 0.3, "laporan": 0.4,
+        "data": 0.3, "informasi": 0.3, "pengumuman": 0.3, "persen": 0.3,
+        "jumlah": 0.3, "total": 0.3, "statistik": 0.3, "target": 0.4,
+        "realisasi": 0.4, "anggaran": 0.4, "apbd": 0.4, "pagu": 0.4,
+        "komisi": 0.3, "fraksi": 0.3, "badan": 0.3, "dprd": 0.3,
+        "pemkab": 0.3, "pemda": 0.3, "dinas": 0.3, "bupati": 0.3,
+        "wakil": 0.3, "anggota": 0.3, "ketua": 0.3, "pemeriksaan": 0.4,
+        "peninjauan": 0.4, "penelitian": 0.4, "kajian": 0.4,
+        "pembahasan": 0.4, "pengesahan": 0.4, "penetapan": 0.4,
         "pelantikan": 0.4,
     },
 }
+
+
 # =====================================================
-# KATEGORI DOMAIN (6 domain — dipakai categorizer.py)
+# KATEGORI DOMAIN (fallback untuk categorizer.py)
 # =====================================================
 CATEGORY_KEYWORDS = {
     "pendidikan": (
@@ -1136,11 +878,11 @@ CATEGORY_KEYWORDS = {
         "pupr", "dinas pekerjaan umum", "tata ruang",
     ),
     "ekonomi": (
-        "ekonomi", "keuangan", "investasi", "usaha", "UMKM",
+        "ekonomi", "keuangan", "investasi", "usaha", "umkm",
         "perdagangan", "pasar", "harga", "inflasi", "pajak",
-        "retribusi", "pendapatan", "belanja", "APBD", "anggaran",
+        "retribusi", "pendapatan", "belanja", "apbd", "anggaran",
         "perbankan", "koperasi", "industri", "pertanian", "perkebunan",
-        "perikanan", "peternakan", "pariwisata", "UMK", "startup",
+        "perikanan", "peternakan", "pariwisata", "umk", "startup",
     ),
     "sosial": (
         "sosial", "masyarakat", "warga", "penduduk", "kemiskinan",
@@ -1155,6 +897,6 @@ CATEGORY_KEYWORDS = {
         "perizinan", "dpmptsp", "inspektorat", "bappeda", "setda",
         "peraturan", "perda", "raperda", "kebijakan", "program",
         "rapat", "sidang", "paripurna", "komisi", "fraksi", "pansus",
-        "banggar", "bapemperda", "musrenbang", " Musrenbang",
+        "banggar", "bapemperda", "musrenbang",
     ),
 }

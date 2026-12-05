@@ -16,7 +16,7 @@ python-dotenv==1.0.1
 
 # ==== UI / CLI ====
 rich==13.7.1
-
+dgs==9.16.1
 # ==== Image ====
 Pillow==10.3.0
 

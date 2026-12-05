@@ -1,22 +1,11 @@
-"""Fetcher & parser HTML — v10 FINAL (fix tanggal + jam).
+"""Fetcher & parser HTML/API/RSS — v10 FINAL (fix tanggal + jam).
 
-Perbaikan kunci v10 (di atas v9):
-- FIX: `_parse_date()` sekarang preserve JAM (bukan hanya tanggal)
-  * Prioritas 1: ISO datetime (YYYY-MM-DDTHH:MM:SS+TZ)
-  * Prioritas 2: "30 November 2026 14:35 WIB"
-  * Prioritas 3: tanggal saja (fallback, default midnight)
-- FIX: `_extract_date_from_soup()` sekarang return jam dari JSON-LD
-  (datePublished biasanya ISO datetime dengan jam)
-
-Perbaikan v9 (dipertahankan):
-- FIX UTAMA: deteksi & recovery binary garbage (gzip/brotli tidak ter-decompress)
-- safe_get() retry 2x dengan verifikasi content encoding
-- Manual gzip decompress fallback jika requests gagal decompress
-- Challenge detection toleran (hanya trigger untuk challenge eksplisit)
-- _FETCH_DIAGNOSTICS benar-benar di-populate
-- Tambah debug_fetch() untuk diagnosa per-URL
-- Structured feed (API/RSS) diprioritaskan SEBELUM HTML scraping
-- Header tidak lagi set Accept-Encoding manual
+Perbaikan kunci v10:
+- `_parse_date()` mempertahankan JAM (ISO datetime, format Indonesia dengan WIB, fallback tanggal).
+- `_extract_date_from_soup()` mengekstrak jam dari JSON-LD, meta tag, dan tag <time>.
+- Deteksi & recovery binary garbage (gzip/brotli/deflate tidak ter-decompress).
+- Challenge/WAF detection toleran (hanya trigger untuk challenge eksplisit).
+- Prioritas pengambilan: Structured API/RSS -> HTML Listing + Detail -> Local Snapshot Fallback.
 """
 from __future__ import annotations
 
@@ -38,7 +27,6 @@ from config import (
     HEADERS, HEADERS_EXTENDED, REQUEST_TIMEOUT, BULAN_ID,
 )
 
-# ===== SUPABASE INTEGRATION (opsional) =====
 try:
     from supabase_client import save_articles_batch as _sb_save_batch
     _SUPABASE_ENABLED = True
@@ -118,7 +106,6 @@ def _is_navigation_text(text: str) -> bool:
 
 
 def _is_challenge_page(html: str) -> bool:
-    """Deteksi challenge page — HANYA trigger untuk challenge eksplisit."""
     if not html:
         return True
 
@@ -207,7 +194,7 @@ def _load_cookies(domain: str) -> dict:
 
 
 # =====================================================
-# safe_get — DENGAN VERIFIKASI ENCODING
+# safe_get — DENGAN VERIFIKASI ENCODING & DECOMPRESSION
 # =====================================================
 def safe_get(url: str):
     """Fetch URL dengan HTTP biasa, verifikasi encoding, retry, dan challenge detection."""
@@ -298,8 +285,7 @@ def safe_get(url: str):
                     last_reason = (
                         f"Response tampak binary/compressed mentah "
                         f"(printable={printable_ratio:.2%}, "
-                        f"Content-Encoding={content_encoding}). "
-                        f"Fix: pip install brotli"
+                        f"Content-Encoding={content_encoding})."
                     )
                     _record_fetch_error(url, last_reason)
                     log.error(
@@ -314,7 +300,6 @@ def safe_get(url: str):
                             import gzip
                             decompressed = gzip.decompress(raw_bytes)
                             text = decompressed.decode("utf-8", errors="replace")
-                            log.info("Manual gzip decompress OK untuk %s", url)
                             recovered = True
                         except Exception as exc2:
                             log.error("Manual gzip gagal: %s", exc2)
@@ -323,12 +308,7 @@ def safe_get(url: str):
                             import brotli
                             decompressed = brotli.decompress(raw_bytes)
                             text = decompressed.decode("utf-8", errors="replace")
-                            log.info("Manual brotli decompress OK untuk %s", url)
                             recovered = True
-                        except ImportError:
-                            log.error(
-                                "Brotli tidak terinstall! Jalankan: pip install brotli"
-                            )
                         except Exception as exc2:
                             log.error("Manual brotli gagal: %s", exc2)
                     elif enc_lower == "deflate":
@@ -336,7 +316,6 @@ def safe_get(url: str):
                             import zlib
                             decompressed = zlib.decompress(raw_bytes)
                             text = decompressed.decode("utf-8", errors="replace")
-                            log.info("Manual deflate decompress OK untuk %s", url)
                             recovered = True
                         except Exception as exc2:
                             log.error("Manual deflate gagal: %s", exc2)
@@ -346,7 +325,6 @@ def safe_get(url: str):
                         response.encoding = "utf-8"
                     else:
                         return None
-
                 else:
                     if text != response.text:
                         response._content = text.encode("utf-8", errors="replace")
@@ -464,7 +442,6 @@ def _derive_title_from_url(url: str) -> str:
 # Ekstraksi gambar
 # =====================================================
 def _extract_image(tag, base_url: str):
-    """Ekstrak URL gambar dari tag <img> dengan prioritas lazy-load."""
     if tag is None:
         return None
 
@@ -624,23 +601,13 @@ def _extract_all_images_from_soup(soup: BeautifulSoup, base_url: str) -> list:
 
 
 # =====================================================
-# Parse tanggal — FIX v10: preserve JAM
+# Parse tanggal — preserve JAM
 # =====================================================
 def _parse_date(raw: str):
-    """Parse tanggal + jam dari string. Return ISO string atau None.
-
-    Prioritas:
-      1. ISO datetime lengkap (YYYY-MM-DDTHH:MM:SS+TZ) — paling akurat
-      2. "30 November 2026 14:35 WIB" — dengan jam
-      3. Tanggal saja (YYYY-MM-DD / DD/MM/YYYY) — default midnight
-      4. Fuzzy dateparser (fallback terakhir)
-    """
     if not raw:
         return None
     raw = str(raw).strip()
 
-    # === PRIORITAS 1: ISO datetime lengkap (paling akurat) ===
-    # Contoh: 2026-11-30T14:35:00+07:00, 2026-11-30T14:35:00Z, 2026-11-30T14:35:00
     m = re.search(
         r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
         raw,
@@ -648,7 +615,6 @@ def _parse_date(raw: str):
     if m:
         return m.group(1)
 
-    # === PRIORITAS 2: "30 November 2026 14:35 WIB" (dengan jam) ===
     m = re.search(
         r"(\d{1,2})\s+(januari|februari|maret|april|mei|juni|juli|agustus|"
         r"september|oktober|november|desember)\s+(\d{4})"
@@ -668,7 +634,6 @@ def _parse_date(raw: str):
         except (KeyError, ValueError):
             pass
 
-    # === PRIORITAS 3: tanggal saja (YYYY-MM-DD / DD/MM/YYYY) ===
     m = re.search(r"(\d{4})-(\d{2})-(\d{2})", raw)
     if m:
         return m.group(0)
@@ -681,7 +646,6 @@ def _parse_date(raw: str):
         except ValueError:
             pass
 
-    # === PRIORITAS 4: fuzzy dateparser (fallback terakhir) ===
     if re.search(r"\b20\d{2}\b", raw):
         try:
             parsed = dateparser.parse(
@@ -689,7 +653,6 @@ def _parse_date(raw: str):
                 tzinfos={"WIB": 25200, "WITA": 28800, "WIT": 32400},
             )
             if parsed:
-                # Preserve jam kalau dateparser berhasil parse
                 if parsed.hour or parsed.minute or parsed.second:
                     return parsed.strftime("%Y-%m-%dT%H:%M:%S")
                 return parsed.strftime("%Y-%m-%d")
@@ -714,7 +677,6 @@ def _extract_date_from_text(text: str):
 
 
 def _extract_date_from_soup(soup: BeautifulSoup, selectors_detail: dict):
-    # JSON-LD — biasanya paling akurat (punya jam + tz)
     for script in soup.find_all("script", type="application/ld+json"):
         try:
             data = json.loads(script.string or "{}")
@@ -739,7 +701,6 @@ def _extract_date_from_soup(soup: BeautifulSoup, selectors_detail: dict):
                                 if date:
                                     return date
 
-    # Meta tags (article:published_time biasanya ISO datetime)
     for attr, val in [
         ("property", "article:published_time"),
         ("property", "og:updated_time"),
@@ -1475,13 +1436,17 @@ def _parse_structured_payload(resp, base_url: str) -> list:
     return out
 
 
-def _fetch_structured_source(source: dict) -> list:
+def _fetch_structured_source(source: dict, max_pages_override: int | None = None) -> list:
     collected, seen = [], set()
     api_urls = source.get("api_urls", [])
     feed_urls = source.get("feed_urls", [])
 
     for base_api in api_urls:
-        max_pages = int(source.get("api_max_pages", source.get("max_pages", 10)))
+        max_pages = int(
+            max_pages_override
+            if max_pages_override is not None
+            else source.get("api_max_pages", source.get("max_pages", 10))
+        )
         for page_num in range(1, max_pages + 1):
             parts = urlsplit(base_api)
             query = dict(parse_qsl(parts.query, keep_blank_values=True))
@@ -1650,7 +1615,7 @@ def _load_local_snapshot(source: dict, network_error=None):
 
 
 # =====================================================
-# SUPABASE PERSIST
+# SUPABASE PERSIST (OPSIONAL DIRECT)
 # =====================================================
 def persist_batch_to_supabase(articles: list, source_cfg: dict) -> dict:
     if not _SUPABASE_ENABLED:
@@ -1685,13 +1650,14 @@ def fetch_source(
     source: dict,
     fetch_detail_enabled: bool = True,
     persist: bool = False,
+    max_pages: int | None = None,
 ) -> dict:
     urls = list(dict.fromkeys([source["url"]] + source.get("fallback_urls", [])))
-    max_pages = source.get("max_pages", 10)
+    effective_max_pages = int(max_pages if max_pages is not None else source.get("max_pages", 10))
     last_err = None
 
     # === PRIORITAS 1: STRUCTURED (API/RSS) ===
-    structured_articles = _fetch_structured_source(source)
+    structured_articles = _fetch_structured_source(source, max_pages_override=max_pages)
     if structured_articles:
         if fetch_detail_enabled:
             for art in structured_articles:
@@ -1796,7 +1762,7 @@ def fetch_source(
         page = 1
         html = resp.text
 
-        while current_url and page <= max_pages:
+        while current_url and page <= effective_max_pages:
             if page > 1:
                 log.info("[%s] GET page %s: %s", source["name"], page, current_url)
                 r = safe_get(current_url)
@@ -1951,7 +1917,6 @@ def fetch_source(
 # DEBUG helper
 # =====================================================
 def debug_fetch(url: str):
-    """Debug fetch — print detail lengkap termasuk encoding & decompression."""
     print(f"\n{'='*80}")
     print(f"🔍 DEBUG FETCH: {url}")
     print(f"{'='*80}")
@@ -1985,7 +1950,6 @@ def debug_fetch(url: str):
         if printable < 0.85:
             print("⚠️  BINARY GARBAGE terdeteksi!")
             print(f"   Content-Encoding: {r.headers.get('content-encoding')}")
-            print("   → Fix: pip install brotli")
             print(f"   First bytes (repr): {r.content[:50]!r}")
         else:
             print(f"First 200 chars: {r.text[:200]!r}")
@@ -1993,8 +1957,6 @@ def debug_fetch(url: str):
         print(f"Is challenge? {_is_challenge_page(r.text)}")
     except Exception as e:
         print(f"❌ Error: {e}")
-        import traceback
-        traceback.print_exc()
 
     print("\n--- Via safe_get ---")
     resp = safe_get(url)

@@ -1,31 +1,52 @@
 name: Scrape Berita DPRD Kuningan
 
 on:
-  # Cron: setiap 6 jam (00:00, 06:00, 12:00, 18:00 UTC)
-  # WIB: 07:00, 13:00, 19:00, 01:00
+  # Cron: setiap 6 jam sekali (4x dalam 24 jam)
+  # UTC : 00:00, 06:00, 12:00, 18:00
+  # WIB : 07:00, 13:00, 19:00, 01:00
   schedule:
     - cron: '0 */6 * * *'
 
   workflow_dispatch:
     inputs:
-      fetch_detail:
-        description: 'Fetch halaman detail artikel (true=lambat lengkap, false=cepat ringkas)'
+      mode:
+        description: 'Mode scraping (incremental = cepat berita baru, full = menyeluruh arsip)'
         required: false
-        default: 'false'
+        default: 'incremental'
         type: choice
         options:
-          - 'false'
-          - 'true'
-      max_pages:
-        description: 'Max halaman per sumber (kosong = pakai config, 2-3 = cepat)'
+          - 'incremental'
+          - 'full'
+      days:
+        description: 'Rentang hari untuk mode incremental (default: 2 hari untuk jadwal 6 jam)'
         required: false
         default: '2'
+        type: string
+      workers:
+        description: 'Jumlah worker paralel untuk identity search (default: 4)'
+        required: false
+        default: '4'
+        type: string
+      fetch_detail:
+        description: 'Fetch halaman detail artikel (true = lengkap, false = cepat ringkas)'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      member:
+        description: 'Opsional: targetkan nama anggota spesifik saja (kosong = semua 55 anggota/ASN)'
+        required: false
+        default: ''
         type: string
 
   push:
     branches: [main]
     paths:
       - 'main.py'
+      - 'hybrid_search.py'
+      - 'db_sync.py'
       - 'scraper.py'
       - 'filter_dprd.py'
       - 'config.py'
@@ -36,6 +57,7 @@ on:
       - 'sentiment.py'
       - 'analytics.py'
       - 'members_master.py'
+      - 'clusterer.py'
       - 'export_html.py'
       - 'preview.py'
       - 'requirements.txt'
@@ -64,6 +86,14 @@ jobs:
           cache: 'pip'
           cache-dependency-path: requirements.txt
 
+      - name: Restore search cache
+        uses: actions/cache@v4
+        with:
+          path: search_cache
+          key: dprd-search-cache-${{ github.run_id }}
+          restore-keys: |
+            dprd-search-cache-
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -73,21 +103,48 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-        run: python scripts/healthcheck.py
+        run: |
+          if [ -f scripts/healthcheck.py ]; then
+            python scripts/healthcheck.py
+          else
+            python -c "import os; assert os.getenv('SUPABASE_URL') and os.getenv('SUPABASE_KEY'), 'SUPABASE secrets belum diset'; print('Environment OK')"
+          fi
 
       - name: Run scraping pipeline (main.py)
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          FETCH_DETAIL_ENABLED: ${{ github.event.inputs.fetch_detail || 'false' }}
-          MAX_PAGES_OVERRIDE: ${{ github.event.inputs.max_pages || '2' }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
           SKIP_GOV_SOURCES: 'true'
           CI: 'true'
           TZ: Asia/Jakarta
         run: |
-          python main.py
+          MODE="${{ github.event.inputs.mode || 'incremental' }}"
+          DAYS="${{ github.event.inputs.days || '2' }}"
+          WORKERS="${{ github.event.inputs.workers || '4' }}"
+          FETCH_DETAIL="${{ github.event.inputs.fetch_detail || 'true' }}"
+          MEMBER="${{ github.event.inputs.member || '' }}"
+
+          CMD="python main.py"
+          if [ "$MODE" = "full" ]; then
+            CMD="$CMD --full"
+          else
+            CMD="$CMD --incremental --days $DAYS"
+          fi
+
+          CMD="$CMD --workers $WORKERS"
+
+          if [ "$FETCH_DETAIL" = "false" ]; then
+            CMD="$CMD --no-detail"
+          fi
+
+          if [ -n "$MEMBER" ]; then
+            CMD="$CMD --member \"$MEMBER\""
+          fi
+
+          echo "Executing: $CMD"
+          eval $CMD
 
       - name: Upload logs as artifact
         if: always()
@@ -143,9 +200,10 @@ jobs:
           echo "| Run ID | \`${{ github.run_id }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Trigger | \`${{ github.event_name }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Branch | \`${{ github.ref_name }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Fetch detail | \`${{ github.event.inputs.fetch_detail || 'false' }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Max pages | \`${{ github.event.inputs.max_pages || '2' }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Skip gov sources | \`true\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Mode | \`${{ github.event.inputs.mode || 'incremental' }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Days Window | \`${{ github.event.inputs.days || '2' }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Workers | \`${{ github.event.inputs.workers || '4' }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Fetch detail | \`${{ github.event.inputs.fetch_detail || 'true' }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Entry point | \`main.py\` |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### Artifacts" >> $GITHUB_STEP_SUMMARY
