@@ -1,11 +1,11 @@
 name: Scrape Berita DPRD Kuningan
 
 on:
-  # Cron: setiap 6 jam sekali (4x dalam 24 jam)
-  # UTC : 00:00, 06:00, 12:00, 18:00
-  # WIB : 07:00, 13:00, 19:00, 01:00
+  # Cron: setiap 6 jam sekali di menit ke-17 (menghindari kemacetan antrean menit :00 GitHub)
+  # UTC : 00:17, 06:17, 12:17, 18:17
+  # WIB : 07:17, 13:17, 19:17, 01:17
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '17 */6 * * *'
 
   workflow_dispatch:
     inputs:
@@ -23,9 +23,9 @@ on:
         default: '2'
         type: string
       workers:
-        description: 'Jumlah worker paralel untuk identity search (default: 4)'
+        description: 'Jumlah worker paralel untuk identity search (default: 8)'
         required: false
-        default: '4'
+        default: '8'
         type: string
       fetch_detail:
         description: 'Fetch halaman detail artikel (true = lengkap, false = cepat ringkas)'
@@ -60,6 +60,7 @@ on:
       - 'clusterer.py'
       - 'export_html.py'
       - 'preview.py'
+      - 'post_scrape_enrich_thumbnails.py'
       - 'requirements.txt'
       - '.github/workflows/scrape.yml'
 
@@ -122,7 +123,7 @@ jobs:
         run: |
           MODE="${{ github.event.inputs.mode || 'incremental' }}"
           DAYS="${{ github.event.inputs.days || '2' }}"
-          WORKERS="${{ github.event.inputs.workers || '4' }}"
+          WORKERS="${{ github.event.inputs.workers || '8' }}"
           FETCH_DETAIL="${{ github.event.inputs.fetch_detail || 'true' }}"
           MEMBER="${{ github.event.inputs.member || '' }}"
 
@@ -145,6 +146,17 @@ jobs:
 
           echo "Executing: $CMD"
           eval $CMD
+
+      - name: Enrich missing thumbnails (post_scrape_enrich_thumbnails.py)
+        if: always()
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_KEY }}
+          THUMBNAIL_LOOKBACK_HOURS: "48"
+          THUMBNAIL_MAX_BATCH: "150"
+          TZ: Asia/Jakarta
+        run: |
+          python post_scrape_enrich_thumbnails.py
 
       - name: Upload logs as artifact
         if: always()
@@ -202,9 +214,9 @@ jobs:
           echo "| Branch | \`${{ github.ref_name }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Mode | \`${{ github.event.inputs.mode || 'incremental' }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Days Window | \`${{ github.event.inputs.days || '2' }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Workers | \`${{ github.event.inputs.workers || '4' }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Workers | \`${{ github.event.inputs.workers || '8' }}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Fetch detail | \`${{ github.event.inputs.fetch_detail || 'true' }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Entry point | \`main.py\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Entry point | \`main.py\` + \`post_scrape_enrich_thumbnails.py\` |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### Artifacts" >> $GITHUB_STEP_SUMMARY
           echo "- Logs: \`scrape-logs-${{ github.run_number }}\`" >> $GITHUB_STEP_SUMMARY
