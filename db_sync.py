@@ -1,13 +1,15 @@
-"""Lapisan Sinkronisasi & Persistensi Supabase — Schema-Aware v2.
+"""Lapisan Sinkronisasi & Persistensi Supabase — Schema-Aware v3.
 
 Fitur utama:
 - Inisialisasi aman klien Supabase (mendukung modul supabase_client atau env langsung).
+- Pencatatan lifecycle eksekusi scraper ke tabel `scrape_runs` (schema-aware + auto-retry).
 - Kanonikalisasi URL, SHA-256 url_hash, dan pembersihan otomatis duplikat eksisting di DB.
 - Resolusi otomatis source_id ke tabel `media_sources` (auto-insert jika domain baru).
 - Pemuatan & normalisasi 55 Anggota DPRD + ASN Sekretariat lengkap dengan gelar & alias.
-- Upsert artikel ke `articles` dan penautan seluruh relasi:
+- Upsert artikel ke `articles` (aman terhadap thumbnail hasil enrich) dan penautan seluruh relasi:
   `article_members`, `article_categories`, `article_commissions`,
   `article_factions`, dan `article_dapils`.
+- Thread-safe untuk eksekusi paralel (workers > 1).
 """
 from __future__ import annotations
 
@@ -16,7 +18,10 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 import urllib.parse
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -30,7 +35,9 @@ logger = logging.getLogger("db_sync")
 
 FRONT_TITLES = {"h", "hj", "drs", "dr", "ir", "kh", "prof", "r", "tb"}
 
+_CACHE_LOCK = threading.RLock()
 _TABLE_COLUMNS_CACHE: Dict[str, Set[str]] = {}
+_TABLE_SAMPLE_CACHE: Dict[str, Dict[str, Any]] = {}
 _SOURCE_ID_BY_DOMAIN: Dict[str, int] = {}
 _SOURCE_NAME_BY_ID: Dict[int, str] = {}
 _MASTER_FK_CACHE: Dict[str, Dict[Any, Any]] = {}
@@ -104,7 +111,7 @@ def to_iso_datetime(raw_date: Any) -> str:
 
 
 # =====================================================
-# INISIALISASI KLIEN SUPABASE
+# INISIALISASI KLIEN SUPABASE & INTROSPEKSI SKEMA
 # =====================================================
 def init_supabase_safe() -> Any:
     try:
@@ -125,8 +132,8 @@ def init_supabase_safe() -> Any:
 
     url = os.getenv("SUPABASE_URL")
     key = (
-        os.getenv("SUPABASE_SERVICE_KEY")
-        or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+        os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+        or os.getenv("SUPABASE_SERVICE_KEY")
         or os.getenv("SUPABASE_KEY")
     )
     if url and key:
@@ -141,18 +148,354 @@ def init_supabase_safe() -> Any:
     return None
 
 
-def get_table_columns(sb_client: Any, table_name: str) -> Set[str]:
-    if table_name in _TABLE_COLUMNS_CACHE:
-        return _TABLE_COLUMNS_CACHE[table_name]
+def _get_table_meta(sb_client: Any, table_name: str) -> Tuple[Set[str], Dict[str, Any]]:
+    with _CACHE_LOCK:
+        if table_name in _TABLE_COLUMNS_CACHE:
+            return set(_TABLE_COLUMNS_CACHE[table_name]), dict(_TABLE_SAMPLE_CACHE.get(table_name, {}))
+    if sb_client is None:
+        return set(), {}
     try:
         res = sb_client.table(table_name).select("*").limit(1).execute()
-        if res and getattr(res, "data", None) and len(res.data) > 0:
-            cols = set(res.data[0].keys())
-            _TABLE_COLUMNS_CACHE[table_name] = cols
-            return cols
-    except Exception:
-        pass
-    return set()
+        rows = getattr(res, "data", None) or []
+        if rows and isinstance(rows[0], dict):
+            sample = dict(rows[0])
+            cols = set(sample.keys())
+            with _CACHE_LOCK:
+                _TABLE_COLUMNS_CACHE[table_name] = cols
+                _TABLE_SAMPLE_CACHE[table_name] = sample
+            return set(cols), sample
+    except Exception as e:
+        logger.debug(f"[SCHEMA] Gagal introspeksi tabel {table_name}: {e}")
+    return set(), {}
+
+
+def get_table_columns(sb_client: Any, table_name: str) -> Set[str]:
+    cols, _ = _get_table_meta(sb_client, table_name)
+    return cols
+
+
+# =====================================================
+# PENCATATAN LOG EKSEKUSI `scrape_runs` (SCHEMA-AWARE)
+# =====================================================
+def _extract_bad_column_from_error(err_str: str) -> Optional[str]:
+    patterns = (
+        r"Could not find the '([^']+)' column",
+        r'column "([^"]+)" of relation',
+        r"column ([a-zA-Z_][a-zA-Z0-9_]*) does not exist",
+        r"invalid input syntax for type [^:]+: .* column \"([^\"]+)\"",
+    )
+    for pat in patterns:
+        m = re.search(pat, err_str, flags=re.IGNORECASE)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _coerce_value_for_sample(value: Any, sample_val: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(sample_val, bool):
+        return bool(value)
+    if isinstance(sample_val, int):
+        try:
+            return int(value)
+        except (ValueError, TypeError):
+            return None
+    if isinstance(sample_val, float):
+        try:
+            return float(value)
+        except (ValueError, TypeError):
+            return None
+    if isinstance(sample_val, str):
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False)
+        return str(value)
+    if isinstance(sample_val, (dict, list)):
+        return value
+    return value
+
+
+def _build_scrape_run_candidates(
+    *,
+    status: str,
+    started_at: Optional[str] = None,
+    finished_at: Optional[str] = None,
+    articles_saved: int = 0,
+    stats: Optional[Dict[str, Any]] = None,
+    mode: str = "INCREMENTAL",
+    trigger: str = "manual",
+    duration_seconds: Optional[float] = None,
+    error_message: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    s = stats or {}
+    inserted = int(s.get("inserted", 0) or 0)
+    updated = int(s.get("updated", 0) or 0)
+    found = int(s.get("raw_found", 0) or 0)
+    accepted = int(s.get("accepted", 0) or 0)
+    sources_total = int(s.get("sources_total", 0) or 0)
+    sources_ok = int(s.get("sources_ok", 0) or 0)
+    sources_failed = int(s.get("sources_failed", 0) or 0)
+    errors_list = [str(e)[:400] for e in (s.get("errors") or [])][:25]
+
+    merged_err = error_message
+    if not merged_err and errors_list:
+        merged_err = " | ".join(errors_list[:3])
+    if merged_err:
+        merged_err = str(merged_err)[:2000]
+
+    meta_obj = dict(metadata or {})
+    meta_obj.update({
+        "mode": mode,
+        "trigger": trigger,
+        "sources_total": sources_total,
+        "sources_ok": sources_ok,
+        "sources_failed": sources_failed,
+        "raw_found": found,
+        "accepted": accepted,
+        "inserted": inserted,
+        "updated": updated,
+        "articles_saved": int(articles_saved),
+    })
+
+    gh_run_id = os.getenv("GITHUB_RUN_ID")
+    gh_run_num = os.getenv("GITHUB_RUN_NUMBER")
+    dur_val = round(float(duration_seconds), 2) if duration_seconds is not None else None
+
+    candidates: Dict[str, Any] = {
+        "status": status,
+        "articles_saved": int(articles_saved),
+        "articles_found": found,
+        "articles_inserted": inserted,
+        "articles_updated": updated,
+        "articles_accepted": accepted,
+        "found": found,
+        "inserted": inserted,
+        "updated": updated,
+        "new_articles": inserted,
+        "updated_articles": updated,
+        "total_articles": int(articles_saved),
+        "sources_total": sources_total,
+        "sources_ok": sources_ok,
+        "sources_failed": sources_failed,
+        "sources_succeeded": sources_ok,
+        "total_sources": sources_total,
+        "mode": mode,
+        "run_mode": mode,
+        "trigger": trigger,
+        "trigger_type": trigger,
+        "error_message": merged_err,
+        "error": merged_err,
+        "errors": errors_list if errors_list else None,
+        "metadata": meta_obj,
+        "stats": meta_obj,
+    }
+    if started_at:
+        candidates["started_at"] = started_at
+    if finished_at:
+        candidates["finished_at"] = finished_at
+    if dur_val is not None:
+        candidates["duration_seconds"] = dur_val
+        candidates["duration_sec"] = dur_val
+    if gh_run_id:
+        candidates["github_run_id"] = gh_run_id
+    if gh_run_num and gh_run_num.isdigit():
+        candidates["github_run_number"] = int(gh_run_num)
+    return candidates
+
+
+def _filter_payload_for_schema(
+    candidates: Dict[str, Any],
+    cols: Set[str],
+    sample: Dict[str, Any],
+    exclude: Set[str],
+    fallback_keys: Tuple[str, ...],
+) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {}
+    if cols:
+        for k, v in candidates.items():
+            if k in exclude or k not in cols:
+                continue
+            if v is None and k not in ("finished_at", "error_message", "error"):
+                continue
+            payload[k] = _coerce_value_for_sample(v, sample.get(k))
+    else:
+        for k in fallback_keys:
+            if k in exclude or k not in candidates:
+                continue
+            payload[k] = candidates[k]
+    return payload
+
+
+def _insert_scrape_run_row(
+    sb_client: Any,
+    payload: Dict[str, Any],
+    pk_col: str,
+) -> Optional[Any]:
+    attempt_payload = dict(payload)
+    for _ in range(8):
+        try:
+            res = sb_client.table("scrape_runs").insert(attempt_payload).execute()
+            rows = getattr(res, "data", None) or []
+            if rows and isinstance(rows[0], dict):
+                return rows[0].get(pk_col) or rows[0].get("run_id") or rows[0].get("id")
+            return None
+        except Exception as e:
+            err_str = str(e)
+            err_low = err_str.lower()
+
+            # Jika PK run_id/id wajib diisi manual (tidak ada default di DB)
+            m_null = re.search(r'null value in column "([^"]+)"', err_low)
+            if m_null:
+                req_col = m_null.group(1)
+                if req_col in ("run_id", "id") and req_col not in attempt_payload:
+                    attempt_payload[req_col] = str(uuid.uuid4())
+                    continue
+                if req_col == "articles_saved" and req_col not in attempt_payload:
+                    attempt_payload[req_col] = 0
+                    continue
+
+            if ("uuid" in err_low or "bigint" in err_low or "22p02" in err_low) and pk_col in attempt_payload:
+                if "bigint" in err_low or "integer" in err_low:
+                    gh_id = os.getenv("GITHUB_RUN_ID")
+                    attempt_payload[pk_col] = int(gh_id) if (gh_id and gh_id.isdigit()) else int(time.time())
+                    continue
+                if "uuid" in err_low:
+                    attempt_payload[pk_col] = str(uuid.uuid4())
+                    continue
+
+            bad_col = _extract_bad_column_from_error(err_str)
+            if bad_col and bad_col in attempt_payload:
+                logger.debug(f"[SCRAPE-RUN] Hapus kolom tidak cocok saat insert: {bad_col}")
+                attempt_payload.pop(bad_col, None)
+                continue
+
+            logger.warning(f"[SCRAPE-RUN] Gagal insert ke scrape_runs: {err_str}")
+            return None
+    return None
+
+
+def start_scrape_run(
+    sb_client: Any,
+    mode: str = "INCREMENTAL",
+    trigger: str = "manual",
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Mencatat baris baru `status='running'` pada tabel `scrape_runs`.
+
+    Mengembalikan dict handle `{"pk_col": ..., "pk_val": ..., "started_at": ...}` atau None.
+    """
+    if sb_client is None:
+        return None
+
+    started_at = datetime.now(timezone.utc).isoformat()
+    cols, sample = _get_table_meta(sb_client, "scrape_runs")
+    pk_col = "run_id" if "run_id" in cols else ("id" if "id" in cols else "run_id")
+
+    candidates = _build_scrape_run_candidates(
+        status="running",
+        started_at=started_at,
+        articles_saved=0,
+        mode=mode,
+        trigger=trigger,
+        metadata=metadata,
+    )
+    payload = _filter_payload_for_schema(
+        candidates=candidates,
+        cols=cols,
+        sample=sample,
+        exclude={pk_col, "finished_at", "duration_seconds", "duration_sec"},
+        fallback_keys=("started_at", "status", "articles_saved"),
+    )
+
+    pk_val = _insert_scrape_run_row(sb_client, payload, pk_col)
+    if pk_val is not None:
+        logger.info(f"[SCRAPE-RUN] Mulai run {pk_col}={pk_val} (mode={mode}, trigger={trigger})")
+        return {"pk_col": pk_col, "pk_val": pk_val, "started_at": started_at}
+
+    logger.warning("[SCRAPE-RUN] Start run tidak mengembalikan ID; akan fallback insert saat finish.")
+    return {"pk_col": pk_col, "pk_val": None, "started_at": started_at}
+
+
+def finish_scrape_run(
+    sb_client: Any,
+    run_handle: Optional[Dict[str, Any]],
+    *,
+    status: str,
+    articles_saved: int,
+    duration_seconds: float,
+    mode: str = "INCREMENTAL",
+    trigger: str = "manual",
+    stats: Optional[Dict[str, Any]] = None,
+    error_message: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Menyelesaikan baris `scrape_runs` (update jika ada handle, atau insert langsung)."""
+    if sb_client is None:
+        return False
+
+    norm_status = status if status in ("success", "partial", "failed") else "partial"
+    finished_at = datetime.now(timezone.utc).isoformat()
+    cols, sample = _get_table_meta(sb_client, "scrape_runs")
+    pk_col = (
+        (run_handle or {}).get("pk_col")
+        or ("run_id" if "run_id" in cols else ("id" if "id" in cols else "run_id"))
+    )
+    pk_val = (run_handle or {}).get("pk_val")
+    started_at = (run_handle or {}).get("started_at") or finished_at
+
+    candidates = _build_scrape_run_candidates(
+        status=norm_status,
+        started_at=started_at,
+        finished_at=finished_at,
+        articles_saved=articles_saved,
+        stats=stats,
+        mode=mode,
+        trigger=trigger,
+        duration_seconds=duration_seconds,
+        error_message=error_message,
+        metadata=metadata,
+    )
+
+    if pk_val is not None:
+        upd_payload = _filter_payload_for_schema(
+            candidates=candidates,
+            cols=cols,
+            sample=sample,
+            exclude={pk_col, "started_at"},
+            fallback_keys=("finished_at", "status", "articles_saved"),
+        )
+        for _ in range(8):
+            try:
+                sb_client.table("scrape_runs").update(upd_payload).eq(pk_col, pk_val).execute()
+                logger.info(
+                    f"[SCRAPE-RUN] Selesai run {pk_col}={pk_val} | status={norm_status} | articles_saved={articles_saved}"
+                )
+                return True
+            except Exception as e:
+                err_str = str(e)
+                bad_col = _extract_bad_column_from_error(err_str)
+                if bad_col and bad_col in upd_payload:
+                    upd_payload.pop(bad_col, None)
+                    continue
+                logger.warning(f"[SCRAPE-RUN] Gagal update {pk_col}={pk_val}: {err_str}")
+                break
+
+    # Fallback: insert langsung sebagai record selesai
+    ins_payload = _filter_payload_for_schema(
+        candidates=candidates,
+        cols=cols,
+        sample=sample,
+        exclude={pk_col},
+        fallback_keys=("started_at", "finished_at", "status", "articles_saved"),
+    )
+    inserted_pk = _insert_scrape_run_row(sb_client, ins_payload, pk_col)
+    if inserted_pk is not None:
+        logger.info(
+            f"[SCRAPE-RUN] Fallback insert selesai {pk_col}={inserted_pk} | status={norm_status} | articles_saved={articles_saved}"
+        )
+        return True
+    return False
 
 
 # =====================================================
@@ -266,31 +609,36 @@ def load_all_registered_members(sb_client: Any = None) -> List[Dict[str, Any]]:
 # =====================================================
 def preload_media_sources(sb_client: Any) -> Dict[int, str]:
     if sb_client is None:
-        return _SOURCE_NAME_BY_ID
+        with _CACHE_LOCK:
+            return dict(_SOURCE_NAME_BY_ID)
     try:
         res = sb_client.table("media_sources").select("id,name,domain").execute()
-        for row in getattr(res, "data", None) or []:
-            sid = row.get("id")
-            if sid is None:
-                continue
-            sid_int = int(sid)
-            name = (row.get("name") or "").strip()
-            domain = (row.get("domain") or "").strip().lower().removeprefix("www.")
-            if name:
-                _SOURCE_NAME_BY_ID[sid_int] = name
-            if domain:
-                _SOURCE_ID_BY_DOMAIN[domain] = sid_int
-        logger.info(f"[SOURCES] Terindeks {len(_SOURCE_NAME_BY_ID)} media dari media_sources.")
+        with _CACHE_LOCK:
+            for row in getattr(res, "data", None) or []:
+                sid = row.get("id")
+                if sid is None:
+                    continue
+                sid_int = int(sid)
+                name = (row.get("name") or "").strip()
+                domain = (row.get("domain") or "").strip().lower().removeprefix("www.")
+                if name:
+                    _SOURCE_NAME_BY_ID[sid_int] = name
+                if domain:
+                    _SOURCE_ID_BY_DOMAIN[domain] = sid_int
+            logger.info(f"[SOURCES] Terindeks {len(_SOURCE_NAME_BY_ID)} media dari media_sources.")
+            return dict(_SOURCE_NAME_BY_ID)
     except Exception as e:
         logger.warning(f"[SOURCES] Gagal memuat media_sources: {e}")
-    return _SOURCE_NAME_BY_ID
+        with _CACHE_LOCK:
+            return dict(_SOURCE_NAME_BY_ID)
 
 
 def get_source_name_by_id(source_id: Any) -> Optional[str]:
     if source_id is None:
         return None
     try:
-        return _SOURCE_NAME_BY_ID.get(int(source_id))
+        with _CACHE_LOCK:
+            return _SOURCE_NAME_BY_ID.get(int(source_id))
     except Exception:
         return None
 
@@ -303,8 +651,9 @@ def get_or_create_source_id(
         slug = re.sub(r"[^a-z0-9]", "", (source_name or "unknown").lower()) or "unknown"
         domain = f"{slug}.internal"
 
-    if domain in _SOURCE_ID_BY_DOMAIN:
-        return _SOURCE_ID_BY_DOMAIN[domain]
+    with _CACHE_LOCK:
+        if domain in _SOURCE_ID_BY_DOMAIN:
+            return _SOURCE_ID_BY_DOMAIN[domain]
 
     try:
         res = (
@@ -317,8 +666,9 @@ def get_or_create_source_id(
         rows = getattr(res, "data", None) or []
         if rows:
             sid = int(rows[0]["id"])
-            _SOURCE_ID_BY_DOMAIN[domain] = sid
-            _SOURCE_NAME_BY_ID[sid] = rows[0].get("name") or source_name
+            with _CACHE_LOCK:
+                _SOURCE_ID_BY_DOMAIN[domain] = sid
+                _SOURCE_NAME_BY_ID[sid] = rows[0].get("name") or source_name
             return sid
     except Exception:
         pass
@@ -336,8 +686,9 @@ def get_or_create_source_id(
         rows = getattr(ins, "data", None) or []
         if rows:
             sid = int(rows[0]["id"])
-            _SOURCE_ID_BY_DOMAIN[domain] = sid
-            _SOURCE_NAME_BY_ID[sid] = rows[0].get("name") or source_name
+            with _CACHE_LOCK:
+                _SOURCE_ID_BY_DOMAIN[domain] = sid
+                _SOURCE_NAME_BY_ID[sid] = rows[0].get("name") or source_name
             return sid
     except Exception as e:
         try:
@@ -351,8 +702,9 @@ def get_or_create_source_id(
             rows = getattr(res, "data", None) or []
             if rows:
                 sid = int(rows[0]["id"])
-                _SOURCE_ID_BY_DOMAIN[domain] = sid
-                _SOURCE_NAME_BY_ID[sid] = rows[0].get("name") or source_name
+                with _CACHE_LOCK:
+                    _SOURCE_ID_BY_DOMAIN[domain] = sid
+                    _SOURCE_NAME_BY_ID[sid] = rows[0].get("name") or source_name
                 return sid
         except Exception:
             pass
@@ -363,8 +715,9 @@ def get_or_create_source_id(
 
 def preload_master_fk_maps(sb_client: Any) -> Dict[str, Dict[Any, Any]]:
     global _MASTER_FK_CACHE
-    if _MASTER_FK_CACHE:
-        return _MASTER_FK_CACHE
+    with _CACHE_LOCK:
+        if _MASTER_FK_CACHE:
+            return _MASTER_FK_CACHE
 
     def _fetch_map(table: str, key_col: str) -> Dict[Any, Any]:
         try:
@@ -377,13 +730,15 @@ def preload_master_fk_maps(sb_client: Any) -> Dict[str, Dict[Any, Any]]:
         except Exception:
             return {}
 
-    _MASTER_FK_CACHE = {
+    maps = {
         "categories": _fetch_map("dprd_categories", "slug"),
         "commissions": _fetch_map("dprd_commissions", "code"),
         "factions": _fetch_map("dprd_factions", "short_name"),
         "dapils": _fetch_map("dprd_dapils", "dapil_number"),
     }
-    return _MASTER_FK_CACHE
+    with _CACHE_LOCK:
+        _MASTER_FK_CACHE = maps
+        return _MASTER_FK_CACHE
 
 
 # =====================================================
@@ -398,7 +753,7 @@ def load_existing_db_index(
     if sb_client is None:
         return url_to_id, hash_to_id, st_to_id, 0
 
-    preload_media_sources(sb_client)
+    src_names = preload_media_sources(sb_client)
 
     try:
         offset = 0
@@ -409,6 +764,7 @@ def load_existing_db_index(
             res = (
                 sb_client.table("articles")
                 .select("id,source_id,canonical_url,url_hash,title")
+                .order("id", desc=False)
                 .range(offset, offset + page_size - 1)
                 .execute()
             )
@@ -424,7 +780,7 @@ def load_existing_db_index(
                 c_url = canonicalize_url(raw_c_url)
                 u_hash = (r.get("url_hash") or "").strip() or (compute_url_hash(c_url) if c_url else "")
                 sid = r.get("source_id")
-                src_name = _SOURCE_NAME_BY_ID.get(int(sid), str(sid or "")) if sid is not None else ""
+                src_name = src_names.get(int(sid), str(sid or "")) if sid is not None else ""
                 st_key = source_title_key(src_name, r.get("title") or "")
 
                 if st_key and st_key in st_to_id and st_to_id[st_key] != aid:
@@ -480,9 +836,12 @@ def link_article_member(
             "context_snippet": (member.get("context_snippet") or "")[:500],
         }
 
-    if _REL_MEMBER_ID_MODE == "bigint":
+    with _CACHE_LOCK:
+        mode = _REL_MEMBER_ID_MODE
+
+    if mode == "bigint":
         candidates = [member_int]
-    elif _REL_MEMBER_ID_MODE == "uuid":
+    elif mode == "uuid":
         candidates = [member_uuid]
     else:
         candidates = [member_uuid, member_int]
@@ -501,21 +860,25 @@ def link_article_member(
                 .execute()
             )
             if getattr(chk, "data", None):
-                if _REL_MEMBER_ID_MODE is None:
-                    _REL_MEMBER_ID_MODE = "uuid" if idx_try == 0 else "bigint"
+                with _CACHE_LOCK:
+                    if _REL_MEMBER_ID_MODE is None:
+                        _REL_MEMBER_ID_MODE = "uuid" if idx_try == 0 else "bigint"
                 return
 
             sb_client.table("article_members").insert(payload).execute()
-            if _REL_MEMBER_ID_MODE is None:
-                _REL_MEMBER_ID_MODE = "uuid" if idx_try == 0 else "bigint"
+            with _CACHE_LOCK:
+                if _REL_MEMBER_ID_MODE is None:
+                    _REL_MEMBER_ID_MODE = "uuid" if idx_try == 0 else "bigint"
             return
         except Exception as e:
             err_str = str(e).lower()
             if "bigint" in err_str or "22p02" in err_str:
-                _REL_MEMBER_ID_MODE = "bigint"
+                with _CACHE_LOCK:
+                    _REL_MEMBER_ID_MODE = "bigint"
                 continue
             if "uuid" in err_str:
-                _REL_MEMBER_ID_MODE = "uuid"
+                with _CACHE_LOCK:
+                    _REL_MEMBER_ID_MODE = "uuid"
                 continue
             if "duplicate" in err_str or "unique" in err_str:
                 return
@@ -587,6 +950,9 @@ def upsert_articles_and_relations(
             or ("AUTO_PUBLISHED" if score_val >= 70.0 else "PENDING_REVIEW")
         )
 
+        thumb_val = (art.get("thumbnail_url") or art.get("image") or "").strip()[:1000]
+        author_val = (art.get("author") or "").strip()[:200]
+
         payload: Dict[str, Any] = {
             "source_id": source_id,
             "canonical_url": c_url,
@@ -594,25 +960,32 @@ def upsert_articles_and_relations(
             "title": title[:500],
             "excerpt": excerpt,
             "content_clean": content_clean,
-            "thumbnail_url": (art.get("thumbnail_url") or art.get("image") or "")[:1000],
-            "author": (art.get("author") or "")[:200],
+            "thumbnail_url": thumb_val,
+            "author": author_val,
             "published_at": to_iso_datetime(art.get("published_at") or art.get("date")),
             "relevance_score": score_val,
             "curation_status": curation_val,
             "matched_keywords": raw_kw,
             "sentiment": sentiment_json,
         }
-        if art.get("sentiment_score") is not None:
+        sent_score_raw = art.get("sentiment_score")
+        if sent_score_raw is None and isinstance(sentiment_json, dict):
+            sent_score_raw = sentiment_json.get("score")
+        if sent_score_raw is not None:
             try:
-                payload["sentiment_score"] = float(art["sentiment_score"])
+                payload["sentiment_score"] = float(sent_score_raw)
             except (ValueError, TypeError):
                 pass
 
         try:
             article_id = existing_id
             if existing_id is not None:
+                # Jangan timpa thumbnail_url/author yang sudah di-enrich jika nilai baru kosong
                 upd_payload = {
-                    k: v for k, v in payload.items() if k not in ("canonical_url", "url_hash")
+                    k: v
+                    for k, v in payload.items()
+                    if k not in ("canonical_url", "url_hash")
+                    and not (k in ("thumbnail_url", "author") and not v)
                 }
                 sb_client.table("articles").update(upd_payload).eq("id", existing_id).execute()
                 updated_existing += 1
@@ -721,6 +1094,7 @@ def fetch_combined_db_articles(
                     "id,source_id,canonical_url,title,excerpt,content_clean,"
                     "published_at,relevance_score,curation_status"
                 )
+                .order("id", desc=False)
                 .range(offset, offset + page_size - 1)
                 .execute()
             )
