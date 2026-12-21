@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Unified Entry Point — Sistem Intelijen Media DPRD Kabupaten Kuningan (Schema-Aware v3)
+Unified Entry Point — Sistem Intelijen Media DPRD Kabupaten Kuningan (Schema-Aware v4)
 
 Integrasi Modular Penuh:
 - config.py        : Sumber media resmi/semi-resmi/lokal & bobot kepercayaan (SOURCE_TRUST)
 - scraper.py       : Pengambilan data terstruktur (WP API/RSS) + HTML listing/detail
 - hybrid_search.py : Identity Search (Gelar + Nama + Jabatan) & Pencarian Hibrida Korpus
-- db_sync.py       : Persistensi Supabase zero-duplicate, relasi entitas & master anggota
+- db_sync.py       : Persistensi Supabase zero-duplicate, relasi entitas, master anggota & log `scrape_runs`
 """
 from __future__ import annotations
 
@@ -14,8 +14,10 @@ import argparse
 import inspect
 import json
 import logging
+import os
 import re
 import sys
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -32,13 +34,16 @@ import config
 import scraper
 from db_sync import (
     canonicalize_url,
+    compute_url_hash,
     fetch_combined_db_articles,
+    finish_scrape_run,
     get_source_name_by_id,
     init_supabase_safe,
     load_all_registered_members,
     load_existing_db_index,
     parse_article_datetime,
     source_title_key,
+    start_scrape_run,
     upsert_articles_and_relations,
 )
 from hybrid_search import (
@@ -79,6 +84,39 @@ def save_scraper_state(state: Dict[str, Any]) -> None:
             json.dump(state, f, indent=2, ensure_ascii=False)
     except Exception as e:
         logger.warning(f"[STATE] Gagal menyimpan .scraper_state.json: {e}")
+
+
+def save_run_stats_file(
+    mode: str,
+    status: str,
+    run_stats: Dict[str, Any],
+    elapsed: float,
+    error_message: Optional[str] = None,
+) -> None:
+    ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    out_path = BASE_DIR / f"statistik_dprd_kuningan_{ts_tag}.json"
+    payload = {
+        "mode": mode,
+        "status": status,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "duration_seconds": round(elapsed, 2),
+        "raw_found": run_stats.get("raw_found", 0),
+        "accepted": run_stats.get("accepted", 0),
+        "inserted": run_stats.get("inserted", 0),
+        "updated": run_stats.get("updated", 0),
+        "articles_saved": run_stats.get("inserted", 0) + run_stats.get("updated", 0),
+        "sources_total": run_stats.get("sources_total", 0),
+        "sources_ok": run_stats.get("sources_ok", 0),
+        "sources_failed": run_stats.get("sources_failed", 0),
+        "sources": run_stats.get("sources_report", []),
+        "errors": run_stats.get("errors", [])[:25],
+        "error_message": error_message,
+    }
+    try:
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        logger.warning(f"[STATS] Gagal menyimpan {out_path.name}: {e}")
 
 
 def determine_execution_mode(
@@ -421,6 +459,8 @@ def process_and_persist_articles(
     origin_tag: str = "scrape_21_media",
     seen_batch_keys: Optional[Set[str]] = None,
     skip_existing: bool = False,
+    state_lock: Optional[threading.RLock] = None,
+    run_stats: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     if not raw_articles:
         return []
@@ -456,6 +496,7 @@ def process_and_persist_articles(
         mapper_mod, ("map_dimensions", "map_article", "extract_dimensions"), ("map", "dimension")
     )
 
+    lock = state_lock or threading.RLock()
     if seen_batch_keys is None:
         seen_batch_keys = set()
 
@@ -471,15 +512,18 @@ def process_and_persist_articles(
             continue
 
         c_url = item["canonical_url"]
+        u_hash = compute_url_hash(c_url)
         st_key = source_title_key(item["source"], item["title"])
-        if c_url in seen_batch_keys or st_key in seen_batch_keys:
-            continue
 
-        # Pada mode INCREMENTAL, langsung lewati artikel yang sudah ada di database
-        if skip_existing and (c_url in u_idx or st_key in s_idx):
-            seen_batch_keys.add(c_url)
-            seen_batch_keys.add(st_key)
-            continue
+        with lock:
+            if c_url in seen_batch_keys or st_key in seen_batch_keys:
+                continue
+
+            # Pada mode INCREMENTAL, langsung lewati artikel yang sudah ada di database
+            if skip_existing and (c_url in u_idx or u_hash in h_idx or st_key in s_idx):
+                seen_batch_keys.add(c_url)
+                seen_batch_keys.add(st_key)
+                continue
 
         matched_members = detect_mentioned_members(item, members)
         accepted, is_dprd_rel, is_member_rel = _passes_strict_dprd_or_member_gate(
@@ -488,8 +532,11 @@ def process_and_persist_articles(
         if not accepted:
             continue
 
-        seen_batch_keys.add(c_url)
-        seen_batch_keys.add(st_key)
+        with lock:
+            if c_url in seen_batch_keys or st_key in seen_batch_keys:
+                continue
+            seen_batch_keys.add(c_url)
+            seen_batch_keys.add(st_key)
 
         item["origin"] = origin_tag
         item["is_dprd_related"] = is_dprd_rel
@@ -558,19 +605,35 @@ def process_and_persist_articles(
 
         accepted_articles.append(item)
 
+    if run_stats is not None:
+        with lock:
+            run_stats["raw_found"] += len(raw_articles)
+            run_stats["accepted"] += len(accepted_articles)
+
     if sb_client is not None and not dry_run and accepted_articles:
+        last_exc: Optional[Exception] = None
         for attempt in range(1, 4):
             try:
-                ins_cnt, upd_cnt = upsert_articles_and_relations(
-                    sb_client, accepted_articles, u_idx, h_idx, s_idx
-                )
+                with lock:
+                    ins_cnt, upd_cnt = upsert_articles_and_relations(
+                        sb_client, accepted_articles, u_idx, h_idx, s_idx
+                    )
+                    if run_stats is not None:
+                        run_stats["inserted"] += ins_cnt
+                        run_stats["updated"] += upd_cnt
                 logger.info(
                     f"[DB-SYNC:{origin_tag}] Lolos={len(accepted_articles)} | Baru={ins_cnt} | Updated={upd_cnt}"
                 )
+                last_exc = None
                 break
             except Exception as exc:
+                last_exc = exc
                 logger.warning(f"[DB-SYNC-RETRY {attempt}/3:{origin_tag}] {exc}")
                 time.sleep(1.5 * attempt)
+
+        if last_exc is not None and run_stats is not None:
+            with lock:
+                run_stats["errors"].append(f"[DB-SYNC:{origin_tag}] {last_exc}")
 
     return accepted_articles
 
@@ -702,6 +765,8 @@ def run_phase_1_scrape(
     seen_batch_keys: Optional[Set[str]] = None,
     fetch_detail: bool = True,
     dry_run: bool = False,
+    state_lock: Optional[threading.RLock] = None,
+    run_stats: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     print(f"\n🔍 PHASE 1: Scrape 21 Sumber Media [Mode: {mode}]")
     all_accepted: List[Dict[str, Any]] = []
@@ -711,6 +776,9 @@ def run_phase_1_scrape(
     existing_urls = set((url_to_id or {}).keys())
     is_inc = mode == "INCREMENTAL"
 
+    if run_stats is not None:
+        run_stats["sources_total"] += total_sources
+
     for idx, src in enumerate(sources, start=1):
         src_dict = dict(src)
         src_name = src_dict.get("name", f"Sumber-{idx}")
@@ -719,6 +787,7 @@ def run_phase_1_scrape(
         logger.info(f"[SCRAPE {idx}/{total_sources}] {src_name} (trust={trust:.2f} | mode={mode})")
 
         raw_items: List[Dict[str, Any]] = []
+        fetch_err: Optional[str] = None
         try:
             page_limit = int(src_dict.get("max_pages", 5)) if mode == "FULL" else 1
             res = scraper.fetch_source(
@@ -729,7 +798,10 @@ def run_phase_1_scrape(
             )
             if isinstance(res, dict):
                 raw_items = list(res.get("articles") or [])
+                if res.get("status") in ("error", "exception") and not raw_items:
+                    fetch_err = str(res.get("error") or res.get("status"))
         except Exception as e:
+            fetch_err = str(e)
             logger.warning(f"[SCRAPE {idx}/{total_sources}] scraper.fetch_source kendala: {e}")
 
         for r in raw_items:
@@ -767,8 +839,26 @@ def run_phase_1_scrape(
             origin_tag=src_name,
             seen_batch_keys=seen_batch_keys,
             skip_existing=is_inc,
+            state_lock=state_lock,
+            run_stats=run_stats,
         )
         all_accepted.extend(accepted)
+
+        src_failed = bool(fetch_err and not raw_items)
+        if run_stats is not None:
+            if src_failed:
+                run_stats["sources_failed"] += 1
+                run_stats["errors"].append(f"[{src_name}] {fetch_err}")
+            else:
+                run_stats["sources_ok"] += 1
+            run_stats["sources_report"].append({
+                "name": src_name,
+                "status": "error" if src_failed else "ok",
+                "raw_count": len(raw_items),
+                "accepted_count": len(accepted),
+                "error": fetch_err if src_failed else None,
+            })
+
         logger.info(
             f"[SCRAPE {idx}/{total_sources}] {src_name} -> mentah={len(raw_items)} lolos_dprd_member={len(accepted)}"
         )
@@ -795,6 +885,8 @@ def run_phase_2_identity_search(
     refresh_cache: bool = False,
     dry_run: bool = False,
     workers: int = 4,
+    state_lock: Optional[threading.RLock] = None,
+    run_stats: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     print(f"\n🔎 PHASE 2: Identity Search Lengkap (Gelar + Nama + Jabatan) [Mode: {mode}]")
     search_articles: List[Dict[str, Any]] = []
@@ -817,7 +909,8 @@ def run_phase_2_identity_search(
 
     total = len(queue)
     is_inc = mode == "INCREMENTAL"
-    known_urls = set((url_to_id or {}).keys()) if is_inc else set()
+    known_urls_snapshot = set((url_to_id or {}).keys()) if is_inc else set()
+    lock = state_lock or threading.RLock()
 
     def _search_single_member(pos: int, member: Dict[str, Any]) -> List[Dict[str, Any]]:
         full_display = member["name"]
@@ -836,7 +929,7 @@ def run_phase_2_identity_search(
             window_days=window_days,
             max_results=max_results,
             refresh_cache=refresh_cache,
-            known_urls=known_urls,
+            known_urls=known_urls_snapshot,
         )
 
         enriched_items: List[Dict[str, Any]] = []
@@ -845,7 +938,7 @@ def run_phase_2_identity_search(
             if art is None:
                 continue
 
-            if is_inc and art["canonical_url"] in known_urls:
+            if is_inc and art["canonical_url"] in known_urls_snapshot:
                 continue
 
             if is_inc and cutoff_dt is not None:
@@ -878,6 +971,8 @@ def run_phase_2_identity_search(
             origin_tag="identity_search",
             seen_batch_keys=seen_batch_keys,
             skip_existing=is_inc,
+            state_lock=lock,
+            run_stats=run_stats,
         )
         logger.info(
             f"[SEARCH {pos}/{total}] {full_display} ({jabatan}) -> kandidat={len(raw_found)} masuk_db={len(processed)}"
@@ -899,6 +994,9 @@ def run_phase_2_identity_search(
                     search_articles.extend(fut.result())
                 except Exception as e:
                     logger.warning(f"[SEARCH] Worker gagal: {e}")
+                    if run_stats is not None:
+                        with lock:
+                            run_stats["errors"].append(f"[SEARCH-WORKER] {e}")
 
     return search_articles
 
@@ -1079,7 +1177,7 @@ def run_phase_4_analytics_and_member_search(
             articles=unique_articles,
             members=members,
             min_score=min_score,
-            top_k=None,  # Tanpa batasan tampilan
+            top_k=None,
         )
         print(f"\n🔎 HASIL HYBRID SEARCH ARTIKEL UNTUK KUERI: '{hybrid_query}' (Total {len(hits)} hasil)")
         print("-" * 110)
@@ -1100,100 +1198,196 @@ def main(args: argparse.Namespace) -> int:
     start_ts = time.time()
     sb_client = None if args.dry_run else init_supabase_safe()
     mode, window_days, cutoff_dt = determine_execution_mode(args, sb_client=sb_client)
+    trigger = os.getenv("GITHUB_EVENT_NAME") or "manual"
 
-    print("╭────────────────────────────────────────────────────────────────────────╮")
-    print("│ 🕵️  Scraper Berita DPRD Kuningan — Unified Intelligent Pipeline        │")
-    print("│ Auto Full/Incremental • Gelar+Nama+Jabatan Search • Zero-Duplicate DB │")
-    print("╰────────────────────────────────────────────────────────────────────────╯")
-    if mode == "FULL":
-        print("🚀 MODE EKSEKUSI: FULL SCRAPE (Menyeluruh dari arsip lama sampai hari ini)")
-    else:
-        cutoff_str = cutoff_dt.strftime("%Y-%m-%d %H:%M UTC") if cutoff_dt else f"{window_days} hari terakhir"
-        print(f"⚡ MODE EKSEKUSI: INCREMENTAL (Hanya berita minggu/hari ini sejak {cutoff_str})")
-
-    master_ok, members = run_phase_0_seed(sb_client=sb_client)
-    if args.seed:
-        return 0 if master_ok else 1
-
-    trust_map: Dict[str, float] = {
-        k.strip().lower(): float(v) for k, v in config.SOURCE_TRUST.items()
-    }
-
-    url_to_id, hash_to_id, st_to_id, _ = (
-        ({}, {}, {}, 0) if args.dry_run else load_existing_db_index(sb_client)
+    should_log_run = bool(
+        sb_client is not None
+        and not args.dry_run
+        and not args.search_db_only
+        and not args.seed
     )
-    seen_batch_keys: Set[str] = set()
+
+    run_stats: Dict[str, Any] = {
+        "sources_total": 0,
+        "sources_ok": 0,
+        "sources_failed": 0,
+        "sources_report": [],
+        "raw_found": 0,
+        "accepted": 0,
+        "inserted": 0,
+        "updated": 0,
+        "errors": [],
+    }
+    state_lock = threading.RLock()
     session_articles: List[Dict[str, Any]] = []
 
-    if not args.only_search and not args.search_db_only:
-        scraped = run_phase_1_scrape(
-            members=members,
-            trust_map=trust_map,
-            mode=mode,
-            cutoff_dt=cutoff_dt,
-            sb_client=sb_client,
-            url_to_id=url_to_id,
-            hash_to_id=hash_to_id,
-            st_to_id=st_to_id,
-            seen_batch_keys=seen_batch_keys,
-            fetch_detail=args.fetch_detail,
-            dry_run=args.dry_run,
-        )
-        session_articles.extend(scraped)
-
-    if (args.search or args.only_search) and not args.search_db_only:
-        searched = run_phase_2_identity_search(
-            members=members,
-            trust_map=trust_map,
-            mode=mode,
-            window_days=window_days,
-            cutoff_dt=cutoff_dt,
-            sb_client=sb_client,
-            url_to_id=url_to_id,
-            hash_to_id=hash_to_id,
-            st_to_id=st_to_id,
-            seen_batch_keys=seen_batch_keys,
-            target_member=args.member,
-            max_results=args.max_search_results,
-            refresh_cache=args.refresh_cache,
-            dry_run=args.dry_run,
-            workers=args.workers,
-        )
-        session_articles.extend(searched)
-
-    if not args.no_cluster and not args.only_search and not args.search_db_only:
-        run_phase_3_clustering()
-
-    run_phase_4_analytics_and_member_search(
-        session_articles=session_articles,
-        members=members,
-        trust_map=trust_map,
-        sb_client=sb_client,
-        dry_run=args.dry_run,
-        min_score=args.min_score,
-        role_filter=args.role,
-        top_n=args.top_members,
-        search_member_query=args.find_member or args.member,
-        hybrid_query=args.query,
+    run_metadata: Dict[str, Any] = {
+        "window_days": window_days,
+        "workers": args.workers,
+        "fetch_detail": args.fetch_detail,
+        "only_search": args.only_search,
+        "target_member": args.member,
+    }
+    run_handle = (
+        start_scrape_run(sb_client, mode=mode, trigger=trigger, metadata=run_metadata)
+        if should_log_run
+        else None
     )
 
-    if not args.dry_run and not args.search_db_only:
-        prev_state = load_scraper_state()
-        now_iso = datetime.now(timezone.utc).isoformat()
-        new_state = {
-            "full_scrape_completed": True if mode == "FULL" else prev_state.get("full_scrape_completed", True),
-            "last_full_run_at": now_iso if mode == "FULL" else prev_state.get("last_full_run_at", now_iso),
-            "last_run_at": now_iso,
-            "last_mode": mode,
-            "total_runs": int(prev_state.get("total_runs", 0)) + 1,
+    final_status = "failed"
+    fatal_error: Optional[str] = None
+    exit_code = 0
+
+    try:
+        print("╭────────────────────────────────────────────────────────────────────────╮")
+        print("│ 🕵️  Scraper Berita DPRD Kuningan — Unified Intelligent Pipeline        │")
+        print("│ Auto Full/Incremental • Gelar+Nama+Jabatan Search • Zero-Duplicate DB │")
+        print("╰────────────────────────────────────────────────────────────────────────╯")
+        if mode == "FULL":
+            print("🚀 MODE EKSEKUSI: FULL SCRAPE (Menyeluruh dari arsip lama sampai hari ini)")
+        else:
+            cutoff_str = (
+                cutoff_dt.strftime("%Y-%m-%d %H:%M UTC")
+                if cutoff_dt
+                else f"{window_days} hari terakhir"
+            )
+            print(f"⚡ MODE EKSEKUSI: INCREMENTAL (Hanya berita minggu/hari ini sejak {cutoff_str})")
+
+        master_ok, members = run_phase_0_seed(sb_client=sb_client)
+        if args.seed:
+            exit_code = 0 if master_ok else 1
+            return exit_code
+
+        trust_map: Dict[str, float] = {
+            k.strip().lower(): float(v) for k, v in config.SOURCE_TRUST.items()
         }
-        save_scraper_state(new_state)
 
-    elapsed = time.time() - start_ts
-    print(
-        f"\n✅ SELESAI dalam {elapsed:.1f} detik | Mode: {mode} | Artikel Sesi Ini: {len(session_articles)}"
-    )
-    return 0
+        url_to_id, hash_to_id, st_to_id, _ = (
+            ({}, {}, {}, 0) if args.dry_run else load_existing_db_index(sb_client)
+        )
+        seen_batch_keys: Set[str] = set()
+
+        if not args.only_search and not args.search_db_only:
+            scraped = run_phase_1_scrape(
+                members=members,
+                trust_map=trust_map,
+                mode=mode,
+                cutoff_dt=cutoff_dt,
+                sb_client=sb_client,
+                url_to_id=url_to_id,
+                hash_to_id=hash_to_id,
+                st_to_id=st_to_id,
+                seen_batch_keys=seen_batch_keys,
+                fetch_detail=args.fetch_detail,
+                dry_run=args.dry_run,
+                state_lock=state_lock,
+                run_stats=run_stats,
+            )
+            session_articles.extend(scraped)
+
+        if (args.search or args.only_search) and not args.search_db_only:
+            searched = run_phase_2_identity_search(
+                members=members,
+                trust_map=trust_map,
+                mode=mode,
+                window_days=window_days,
+                cutoff_dt=cutoff_dt,
+                sb_client=sb_client,
+                url_to_id=url_to_id,
+                hash_to_id=hash_to_id,
+                st_to_id=st_to_id,
+                seen_batch_keys=seen_batch_keys,
+                target_member=args.member,
+                max_results=args.max_search_results,
+                refresh_cache=args.refresh_cache,
+                dry_run=args.dry_run,
+                workers=args.workers,
+                state_lock=state_lock,
+                run_stats=run_stats,
+            )
+            session_articles.extend(searched)
+
+        if not args.no_cluster and not args.only_search and not args.search_db_only:
+            run_phase_3_clustering()
+
+        run_phase_4_analytics_and_member_search(
+            session_articles=session_articles,
+            members=members,
+            trust_map=trust_map,
+            sb_client=sb_client,
+            dry_run=args.dry_run,
+            min_score=args.min_score,
+            role_filter=args.role,
+            top_n=args.top_members,
+            search_member_query=args.find_member or args.member,
+            hybrid_query=args.query,
+        )
+
+        if not args.dry_run and not args.search_db_only:
+            prev_state = load_scraper_state()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            new_state = {
+                "full_scrape_completed": True if mode == "FULL" else prev_state.get("full_scrape_completed", True),
+                "last_full_run_at": now_iso if mode == "FULL" else prev_state.get("last_full_run_at", now_iso),
+                "last_run_at": now_iso,
+                "last_mode": mode,
+                "total_runs": int(prev_state.get("total_runs", 0)) + 1,
+            }
+            save_scraper_state(new_state)
+
+        total_saved = run_stats["inserted"] + run_stats["updated"]
+        if (
+            run_stats["sources_total"] > 0
+            and run_stats["sources_ok"] == 0
+            and not args.only_search
+            and total_saved == 0
+        ):
+            final_status = "failed"
+            exit_code = 1
+        elif run_stats["sources_failed"] > 0 or run_stats["errors"]:
+            final_status = "partial"
+            exit_code = 0
+        else:
+            final_status = "success"
+            exit_code = 0
+
+        elapsed = time.time() - start_ts
+        if not args.dry_run and not args.search_db_only:
+            save_run_stats_file(mode, final_status, run_stats, elapsed)
+
+        print(
+            f"\n✅ SELESAI dalam {elapsed:.1f} detik | Mode: {mode} | Status: {final_status} "
+            f"| Lolos: {len(session_articles)} | Baru: {run_stats['inserted']} | Updated: {run_stats['updated']}"
+        )
+        return exit_code
+
+    except Exception as exc:
+        fatal_error = f"{type(exc).__name__}: {exc}"
+        run_stats["errors"].append(fatal_error)
+        final_status = "failed"
+        exit_code = 1
+        logger.exception(f"[FATAL] Pipeline berhenti karena error: {fatal_error}")
+        elapsed = time.time() - start_ts
+        if not args.dry_run and not args.search_db_only:
+            save_run_stats_file(mode, final_status, run_stats, elapsed, error_message=fatal_error)
+        return exit_code
+
+    finally:
+        if should_log_run:
+            elapsed = time.time() - start_ts
+            total_saved = run_stats["inserted"] + run_stats["updated"]
+            finish_scrape_run(
+                sb_client,
+                run_handle,
+                status=final_status,
+                articles_saved=total_saved,
+                duration_seconds=elapsed,
+                mode=mode,
+                trigger=trigger,
+                stats=run_stats,
+                error_message=fatal_error,
+                metadata=run_metadata,
+            )
 
 
 if __name__ == "__main__":
