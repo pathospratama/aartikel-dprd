@@ -1,12 +1,14 @@
-"""Lapisan Sinkronisasi & Persistensi Supabase — Schema-Aware v3.
+"""Lapisan Sinkronisasi & Persistensi Supabase — Schema-Aware v4.
 
 Fitur utama:
 - Inisialisasi aman klien Supabase (mendukung modul supabase_client atau env langsung).
 - Pencatatan lifecycle eksekusi scraper ke tabel `scrape_runs` (schema-aware + auto-retry).
-- Kanonikalisasi URL, SHA-256 url_hash, dan pembersihan otomatis duplikat eksisting di DB.
+- Kanonikalisasi URL, SHA-256 url_hash, dan pembersihan aman duplikat non-manual di DB.
+- Proteksi penuh artikel manual/terproteksi (MANUAL_PUBLISHED, dll.) agar tidak tertimpa/terhapus scraper.
+- Proteksi thumbnail di Supabase Storage bucket `news-thumbnails` agar tidak tertimpa hotlink eksternal.
 - Resolusi otomatis source_id ke tabel `media_sources` (auto-insert jika domain baru).
 - Pemuatan & normalisasi 55 Anggota DPRD + ASN Sekretariat lengkap dengan gelar & alias.
-- Upsert artikel ke `articles` (aman terhadap thumbnail hasil enrich) dan penautan seluruh relasi:
+- Upsert artikel ke `articles` dan penautan seluruh relasi:
   `article_members`, `article_categories`, `article_commissions`,
   `article_factions`, dan `article_dapils`.
 - Thread-safe untuk eksekusi paralel (workers > 1).
@@ -34,6 +36,28 @@ load_dotenv(BASE_DIR / ".env")
 logger = logging.getLogger("db_sync")
 
 FRONT_TITLES = {"h", "hj", "drs", "dr", "ir", "kh", "prof", "r", "tb"}
+SUPABASE_THUMBNAIL_BUCKET = (
+    os.getenv("SUPABASE_THUMBNAIL_BUCKET") or "news-thumbnails"
+).strip() or "news-thumbnails"
+
+PROTECTED_CURATION_STATUSES: Set[str] = {
+    "MANUAL_PUBLISHED",
+    "MANUAL_DRAFT",
+    "MANUAL_ARCHIVED",
+    "MANUAL_HIDDEN",
+    "ARCHIVED",
+    "REJECTED",
+    "HIDDEN",
+    "PUBLISHED",
+}
+
+_ARTICLE_CHILD_TABLES: Tuple[str, ...] = (
+    "article_members",
+    "article_categories",
+    "article_commissions",
+    "article_factions",
+    "article_dapils",
+)
 
 _CACHE_LOCK = threading.RLock()
 _TABLE_COLUMNS_CACHE: Dict[str, Set[str]] = {}
@@ -41,11 +65,13 @@ _TABLE_SAMPLE_CACHE: Dict[str, Dict[str, Any]] = {}
 _SOURCE_ID_BY_DOMAIN: Dict[str, int] = {}
 _SOURCE_NAME_BY_ID: Dict[int, str] = {}
 _MASTER_FK_CACHE: Dict[str, Dict[Any, Any]] = {}
+_ARTICLE_STATUS_BY_ID: Dict[str, str] = {}
+_ARTICLE_THUMB_BY_ID: Dict[str, str] = {}
 _REL_MEMBER_ID_MODE: Optional[str] = None  # "uuid" atau "bigint"
 
 
 # =====================================================
-# NORMALISASI URL, HASH & WAKTU
+# NORMALISASI URL, HASH, WAKTU & GUARD STATUS/STORAGE
 # =====================================================
 def canonicalize_url(raw_url: str) -> str:
     u = (raw_url or "").strip()
@@ -99,6 +125,7 @@ def parse_article_datetime(raw_date: Any) -> Optional[datetime]:
         pass
     try:
         from email.utils import parsedate_to_datetime
+
         dt = parsedate_to_datetime(s)
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     except Exception:
@@ -108,6 +135,31 @@ def parse_article_datetime(raw_date: Any) -> Optional[datetime]:
 def to_iso_datetime(raw_date: Any) -> str:
     dt = parse_article_datetime(raw_date)
     return (dt or datetime.now(timezone.utc)).isoformat()
+
+
+def is_protected_status(status: Any) -> bool:
+    s = str(status or "").strip().upper()
+    if not s:
+        return False
+    return s.startswith("MANUAL_") or s in PROTECTED_CURATION_STATUSES
+
+
+def is_storage_thumbnail(url: Any) -> bool:
+    u = str(url or "").strip().lower()
+    if not u:
+        return False
+    bucket = SUPABASE_THUMBNAIL_BUCKET.lower()
+    if (
+        f"/storage/v1/object/public/{bucket}/" in u
+        or f"/storage/v1/object/sign/{bucket}/" in u
+        or f"/storage/v1/render/image/public/{bucket}/" in u
+    ):
+        return True
+    sb_url = (os.getenv("SUPABASE_URL") or "").strip().lower()
+    sb_host = urllib.parse.urlparse(sb_url).hostname or "" if sb_url else ""
+    if sb_host and sb_host in u and f"/{bucket}/" in u:
+        return True
+    return False
 
 
 # =====================================================
@@ -344,7 +396,6 @@ def _insert_scrape_run_row(
             err_str = str(e)
             err_low = err_str.lower()
 
-            # Jika PK run_id/id wajib diisi manual (tidak ada default di DB)
             m_null = re.search(r'null value in column "([^"]+)"', err_low)
             if m_null:
                 req_col = m_null.group(1)
@@ -381,10 +432,7 @@ def start_scrape_run(
     trigger: str = "manual",
     metadata: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Mencatat baris baru `status='running'` pada tabel `scrape_runs`.
-
-    Mengembalikan dict handle `{"pk_col": ..., "pk_val": ..., "started_at": ...}` atau None.
-    """
+    """Mencatat baris baru `status='running'` pada tabel `scrape_runs`."""
     if sb_client is None:
         return None
 
@@ -481,7 +529,6 @@ def finish_scrape_run(
                 logger.warning(f"[SCRAPE-RUN] Gagal update {pk_col}={pk_val}: {err_str}")
                 break
 
-    # Fallback: insert langsung sebagai record selesai
     ins_payload = _filter_payload_for_schema(
         candidates=candidates,
         cols=cols,
@@ -742,8 +789,52 @@ def preload_master_fk_maps(sb_client: Any) -> Dict[str, Dict[Any, Any]]:
 
 
 # =====================================================
-# INDEKS ARTIKEL EKSISTING & DEDUPLIKASI DB
+# INDEKS ARTIKEL EKSISTING, CACHE GUARD & DEDUPLIKASI
 # =====================================================
+def _delete_article_cascade(sb_client: Any, article_id: str) -> None:
+    for child_tbl in _ARTICLE_CHILD_TABLES:
+        try:
+            sb_client.table(child_tbl).delete().eq("article_id", article_id).execute()
+        except Exception:
+            pass
+    sb_client.table("articles").delete().eq("id", article_id).execute()
+    with _CACHE_LOCK:
+        _ARTICLE_STATUS_BY_ID.pop(article_id, None)
+        _ARTICLE_THUMB_BY_ID.pop(article_id, None)
+
+
+def _get_existing_article_guard(sb_client: Any, article_id: str) -> Tuple[str, str]:
+    with _CACHE_LOCK:
+        if article_id in _ARTICLE_STATUS_BY_ID:
+            return (
+                _ARTICLE_STATUS_BY_ID[article_id],
+                _ARTICLE_THUMB_BY_ID.get(article_id, ""),
+            )
+
+    if sb_client is None:
+        return "", ""
+
+    try:
+        res = (
+            sb_client.table("articles")
+            .select("curation_status,thumbnail_url")
+            .eq("id", article_id)
+            .limit(1)
+            .execute()
+        )
+        rows = getattr(res, "data", None) or []
+        if rows and isinstance(rows[0], dict):
+            status_val = str(rows[0].get("curation_status") or "").strip()
+            thumb_val = str(rows[0].get("thumbnail_url") or "").strip()
+            with _CACHE_LOCK:
+                _ARTICLE_STATUS_BY_ID[article_id] = status_val
+                _ARTICLE_THUMB_BY_ID[article_id] = thumb_val
+            return status_val, thumb_val
+    except Exception as e:
+        logger.debug(f"[GUARD] Gagal memeriksa status artikel {article_id}: {e}")
+    return "", ""
+
+
 def load_existing_db_index(
     sb_client: Any,
 ) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, str], int]:
@@ -759,15 +850,27 @@ def load_existing_db_index(
         offset = 0
         page_size = 1000
         duplicate_ids_to_clean: List[str] = []
+        status_snapshot: Dict[str, str] = {}
+        thumb_snapshot: Dict[str, str] = {}
+        select_cols = "id,source_id,canonical_url,url_hash,title,curation_status,thumbnail_url"
+        protected_count = 0
 
         while True:
-            res = (
-                sb_client.table("articles")
-                .select("id,source_id,canonical_url,url_hash,title")
-                .order("id", desc=False)
-                .range(offset, offset + page_size - 1)
-                .execute()
-            )
+            try:
+                res = (
+                    sb_client.table("articles")
+                    .select(select_cols)
+                    .order("id", desc=False)
+                    .range(offset, offset + page_size - 1)
+                    .execute()
+                )
+            except Exception as col_err:
+                if select_cols != "id,source_id,canonical_url,url_hash,title":
+                    logger.debug(f"[DB-INDEX] Fallback select minimal: {col_err}")
+                    select_cols = "id,source_id,canonical_url,url_hash,title"
+                    continue
+                raise
+
             rows = getattr(res, "data", None) or []
             if not rows:
                 break
@@ -776,15 +879,46 @@ def load_existing_db_index(
                 aid = r.get("id")
                 if not aid:
                     continue
+                aid_str = str(aid)
                 raw_c_url = r.get("canonical_url") or ""
                 c_url = canonicalize_url(raw_c_url)
-                u_hash = (r.get("url_hash") or "").strip() or (compute_url_hash(c_url) if c_url else "")
+                u_hash = (r.get("url_hash") or "").strip() or (
+                    compute_url_hash(c_url) if c_url else ""
+                )
                 sid = r.get("source_id")
                 src_name = src_names.get(int(sid), str(sid or "")) if sid is not None else ""
                 st_key = source_title_key(src_name, r.get("title") or "")
+                c_status = str(r.get("curation_status") or "").strip()
+                c_thumb = str(r.get("thumbnail_url") or "").strip()
 
-                if st_key and st_key in st_to_id and st_to_id[st_key] != aid:
-                    duplicate_ids_to_clean.append(aid)
+                status_snapshot[aid_str] = c_status
+                thumb_snapshot[aid_str] = c_thumb
+                cur_protected = is_protected_status(c_status)
+                if cur_protected:
+                    protected_count += 1
+
+                if st_key and st_key in st_to_id and str(st_to_id[st_key]) != aid_str:
+                    existing_st_id = str(st_to_id[st_key])
+                    existing_protected = is_protected_status(status_snapshot.get(existing_st_id))
+
+                    if cur_protected and not existing_protected:
+                        # Artikel manual/terproteksi menang atas hasil scrape
+                        st_to_id[st_key] = aid
+                        if c_url:
+                            url_to_id[c_url] = aid
+                        if u_hash:
+                            hash_to_id[u_hash] = aid
+                        continue
+
+                    if existing_protected or cur_protected:
+                        # Jangan pernah hapus baris jika salah satu adalah artikel manual/terproteksi
+                        if c_url:
+                            url_to_id[c_url] = aid
+                        if u_hash:
+                            hash_to_id[u_hash] = aid
+                        continue
+
+                    duplicate_ids_to_clean.append(aid_str)
                     continue
 
                 if c_url:
@@ -798,18 +932,29 @@ def load_existing_db_index(
                 break
             offset += page_size
 
-        if duplicate_ids_to_clean:
-            for dup_id in duplicate_ids_to_clean[:200]:
-                try:
-                    sb_client.table("article_members").delete().eq("article_id", dup_id).execute()
-                    sb_client.table("articles").delete().eq("id", dup_id).execute()
-                except Exception:
-                    pass
-            logger.info(
-                f"[DB-DEDUP] Membersihkan {len(duplicate_ids_to_clean)} duplikat identik di DB."
-            )
+        with _CACHE_LOCK:
+            _ARTICLE_STATUS_BY_ID.clear()
+            _ARTICLE_STATUS_BY_ID.update(status_snapshot)
+            _ARTICLE_THUMB_BY_ID.clear()
+            _ARTICLE_THUMB_BY_ID.update(thumb_snapshot)
 
-        logger.info(f"[DB-INDEX] Terindeks {len(url_to_id)} artikel unik eksisting di Supabase.")
+        if duplicate_ids_to_clean:
+            cleaned = 0
+            for dup_id in duplicate_ids_to_clean[:200]:
+                if is_protected_status(status_snapshot.get(dup_id)):
+                    continue
+                try:
+                    _delete_article_cascade(sb_client, dup_id)
+                    cleaned += 1
+                except Exception as del_err:
+                    logger.debug(f"[DB-DEDUP] Gagal hapus duplikat {dup_id}: {del_err}")
+            if cleaned:
+                logger.info(f"[DB-DEDUP] Membersihkan {cleaned} duplikat scraped identik di DB.")
+
+        logger.info(
+            f"[DB-INDEX] Terindeks {len(url_to_id)} artikel unik eksisting "
+            f"({protected_count} manual/terproteksi)."
+        )
         return url_to_id, hash_to_id, st_to_id, len(url_to_id)
     except Exception as e:
         logger.warning(f"[DB-INDEX] Gagal memuat indeks artikel eksisting: {e}")
@@ -892,6 +1037,8 @@ def upsert_articles_and_relations(
     url_to_id: Dict[str, str],
     hash_to_id: Dict[str, str],
     st_to_id: Dict[str, str],
+    *,
+    skip_protected: bool = True,
 ) -> Tuple[int, int]:
     if sb_client is None or not articles:
         return 0, 0
@@ -899,6 +1046,7 @@ def upsert_articles_and_relations(
     master_fk = preload_master_fk_maps(sb_client)
     inserted_new = 0
     updated_existing = 0
+    skipped_protected = 0
 
     for art in articles:
         raw_url = (art.get("canonical_url") or art.get("url") or art.get("link") or "").strip()
@@ -911,6 +1059,19 @@ def upsert_articles_and_relations(
         u_hash = compute_url_hash(c_url)
         st_key = source_title_key(source_name, title)
         existing_id = hash_to_id.get(u_hash) or url_to_id.get(c_url) or st_to_id.get(st_key)
+
+        existing_status = ""
+        existing_thumb = ""
+        if existing_id is not None:
+            existing_status, existing_thumb = _get_existing_article_guard(
+                sb_client, str(existing_id)
+            )
+            if skip_protected and is_protected_status(existing_status):
+                skipped_protected += 1
+                logger.debug(
+                    f"[DB-SYNC] Lewati '{title[:45]}' karena status terproteksi ({existing_status})."
+                )
+                continue
 
         source_id = get_or_create_source_id(
             sb_client,
@@ -980,14 +1141,24 @@ def upsert_articles_and_relations(
         try:
             article_id = existing_id
             if existing_id is not None:
-                # Jangan timpa thumbnail_url/author yang sudah di-enrich jika nilai baru kosong
+                # Jangan timpa thumbnail Supabase Storage (news-thumbnails) dengan hotlink eksternal
+                preserve_thumb = (not thumb_val) or (
+                    is_storage_thumbnail(existing_thumb) and not is_storage_thumbnail(thumb_val)
+                )
                 upd_payload = {
                     k: v
                     for k, v in payload.items()
                     if k not in ("canonical_url", "url_hash")
-                    and not (k in ("thumbnail_url", "author") and not v)
+                    and not (k == "thumbnail_url" and preserve_thumb)
+                    and not (k == "author" and not author_val)
                 }
                 sb_client.table("articles").update(upd_payload).eq("id", existing_id).execute()
+                with _CACHE_LOCK:
+                    _ARTICLE_STATUS_BY_ID[str(existing_id)] = str(
+                        upd_payload.get("curation_status", existing_status)
+                    )
+                    if not preserve_thumb and "thumbnail_url" in upd_payload:
+                        _ARTICLE_THUMB_BY_ID[str(existing_id)] = thumb_val
                 updated_existing += 1
             else:
                 ins = sb_client.table("articles").insert(payload).execute()
@@ -997,6 +1168,9 @@ def upsert_articles_and_relations(
                     url_to_id[c_url] = article_id
                     hash_to_id[u_hash] = article_id
                     st_to_id[st_key] = article_id
+                    with _CACHE_LOCK:
+                        _ARTICLE_STATUS_BY_ID[str(article_id)] = str(curation_val)
+                        _ARTICLE_THUMB_BY_ID[str(article_id)] = thumb_val
                     inserted_new += 1
 
             if article_id:
@@ -1067,10 +1241,14 @@ def upsert_articles_and_relations(
         except Exception as e:
             err_msg = str(e).lower()
             if "duplicate" in err_msg or "unique" in err_msg:
-                updated_existing += 1
+                logger.debug(f"[DB-SYNC-DUP] Lewati konflik unik '{title[:45]}'.")
             else:
                 logger.warning(f"[DB-SYNC-ERR] '{title[:45]}': {e}")
 
+    if skipped_protected:
+        logger.info(
+            f"[DB-SYNC] Dilewati {skipped_protected} artikel manual/terproteksi agar tidak tertimpa scraper."
+        )
     return inserted_new, updated_existing
 
 
@@ -1086,18 +1264,34 @@ def fetch_combined_db_articles(
         all_rows: List[Dict[str, Any]] = []
         offset = 0
         page_size = 1000
+        select_cols = (
+            "id,source_id,canonical_url,title,excerpt,content_clean,"
+            "thumbnail_url,author,published_at,relevance_score,curation_status,"
+            "matched_keywords,sentiment"
+        )
+        fallback_cols = (
+            "id,source_id,canonical_url,title,excerpt,content_clean,"
+            "published_at,relevance_score,curation_status"
+        )
 
         while True:
-            res = (
-                sb_client.table("articles")
-                .select(
-                    "id,source_id,canonical_url,title,excerpt,content_clean,"
-                    "published_at,relevance_score,curation_status"
+            try:
+                res = (
+                    sb_client.table("articles")
+                    .select(select_cols)
+                    .order("id", desc=False)
+                    .range(offset, offset + page_size - 1)
+                    .execute()
                 )
-                .order("id", desc=False)
-                .range(offset, offset + page_size - 1)
-                .execute()
-            )
+            except Exception as col_err:
+                if select_cols != fallback_cols:
+                    logger.debug(f"[DB-READ] Fallback ke kolom minimal: {col_err}")
+                    select_cols = fallback_cols
+                    all_rows = []
+                    offset = 0
+                    continue
+                raise
+
             rows = getattr(res, "data", None) or []
             if not rows:
                 break
