@@ -115,37 +115,38 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_KEY }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ github.event.inputs.mode || 'incremental' }}
+          INPUT_DAYS: ${{ github.event.inputs.days || '2' }}
+          INPUT_WORKERS: ${{ github.event.inputs.workers || '8' }}
+          INPUT_FETCH_DETAIL: ${{ github.event.inputs.fetch_detail || 'true' }}
+          INPUT_MEMBER: ${{ github.event.inputs.member || '' }}
           SKIP_GOV_SOURCES: 'true'
           CI: 'true'
           TZ: Asia/Jakarta
         run: |
-          MODE="${{ github.event.inputs.mode || 'incremental' }}"
-          DAYS="${{ github.event.inputs.days || '2' }}"
-          WORKERS="${{ github.event.inputs.workers || '8' }}"
-          FETCH_DETAIL="${{ github.event.inputs.fetch_detail || 'true' }}"
-          MEMBER="${{ github.event.inputs.member || '' }}"
-
-          CMD="python main.py"
-          if [ "$MODE" = "full" ]; then
-            CMD="$CMD --full"
+          CMD=(python main.py)
+          if [ "$INPUT_MODE" = "full" ]; then
+            CMD+=(--full)
           else
-            CMD="$CMD --incremental --days $DAYS"
+            CMD+=(--incremental --days "$INPUT_DAYS")
           fi
 
-          CMD="$CMD --workers $WORKERS"
+          CMD+=(--workers "$INPUT_WORKERS")
 
-          if [ "$FETCH_DETAIL" = "false" ]; then
-            CMD="$CMD --no-detail"
+          if [ "$INPUT_FETCH_DETAIL" = "false" ]; then
+            CMD+=(--no-detail)
           fi
 
-          if [ -n "$MEMBER" ]; then
-            CMD="$CMD --member \"$MEMBER\""
+          if [ -n "$INPUT_MEMBER" ]; then
+            CMD+=(--member "$INPUT_MEMBER")
           fi
 
-          echo "Executing: $CMD"
-          eval $CMD
+          echo "Executing: ${CMD[*]}"
+          "${CMD[@]}"
 
       - name: Enrich missing thumbnails (post_scrape_enrich_thumbnails.py)
         if: always()
@@ -188,7 +189,7 @@ jobs:
             echo "Tidak ada stats file - skip."
             exit 0
           fi
-          FAILED=$(python -c "import json,glob; fs=sorted(glob.glob('statistik_dprd_kuningan_*.json')); d=json.load(open(fs[-1])); s=d.get('sources',[]) or []; print(sum(1 for r in s if r.get('status') in ('error','exception')))")
+          FAILED=$(python -c "import json,glob; fs=sorted(glob.glob('statistik_dprd_kuningan_*.json')); d=json.load(open(fs[-1], encoding='utf-8')); s=d.get('sources',[]) or []; print(sum(1 for r in s if r.get('status') in ('error','exception')))")
           if [ "$FAILED" -gt 0 ]; then
             echo "::warning title=Partial scrape::$FAILED sumber gagal, tapi output tetap valid (exit 0)"
           else
@@ -205,19 +206,19 @@ jobs:
       - name: Summary
         if: always()
         run: |
-          echo "## Scrape Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Item | Value |" >> $GITHUB_STEP_SUMMARY
-          echo "|------|-------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Run ID | \`${{ github.run_id }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Trigger | \`${{ github.event_name }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Branch | \`${{ github.ref_name }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Mode | \`${{ github.event.inputs.mode || 'incremental' }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Days Window | \`${{ github.event.inputs.days || '2' }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Workers | \`${{ github.event.inputs.workers || '8' }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Fetch detail | \`${{ github.event.inputs.fetch_detail || 'true' }}\` |" >> $GITHUB_STEP_SUMMARY
-          echo "| Entry point | \`main.py\` + \`post_scrape_enrich_thumbnails.py\` |" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Artifacts" >> $GITHUB_STEP_SUMMARY
-          echo "- Logs: \`scrape-logs-${{ github.run_number }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- Hasil: \`scrape-hasil-${{ github.run_number }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "## Scrape Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Item | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Run ID | \`${{ github.run_id }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Trigger | \`${{ github.event_name }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Branch | \`${{ github.ref_name }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Mode | \`${{ github.event.inputs.mode || 'incremental' }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Days Window | \`${{ github.event.inputs.days || '2' }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Workers | \`${{ github.event.inputs.workers || '8' }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Fetch detail | \`${{ github.event.inputs.fetch_detail || 'true' }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Entry point | \`main.py\` + \`post_scrape_enrich_thumbnails.py\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Artifacts" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Logs: \`scrape-logs-${{ github.run_number }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Hasil: \`scrape-hasil-${{ github.run_number }}\`" >> "$GITHUB_STEP_SUMMARY"
